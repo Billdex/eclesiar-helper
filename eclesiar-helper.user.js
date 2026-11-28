@@ -3623,6 +3623,12 @@
         dropped.push(item);
         removed += 1;
       });
+      // 在途登记也要一起摘掉：它们的结果已被代数校验判为作废，
+      // 继续让新的 ensure / refresh 合并进去只会拿到 null，等于这次请求根本没发出去。
+      // 只摘登记、不 abort——已经发出的请求照常跑完（超时由 apiClient 负责）。
+      [...inflight.keys()].forEach((item) => {
+        if (matchesPrefix(item, wanted)) inflight.delete(item);
+      });
       [...failures.keys()].forEach((item) => {
         if (!matchesPrefix(item, wanted)) return;
         failures.delete(item);
@@ -4621,9 +4627,16 @@
       };
 
       const attempt = async (id, force) => {
-        await Promise.all(
+        const sides = await Promise.all(
           ['SELL', 'BUY'].map((one) => pull({ id, side: one }, force))
         );
+        // null = 请求在途期间缓存被 invalidate / clear（结果作废）：不能当成本轮成功，
+        // 否则这个币种不进 failedIds，状态栏会漏报失败、行上却显示「拉取失败」。
+        if (sides.some((entry) => !entry)) {
+          const error = new Error('DROPPED');
+          error.code = 'DROPPED';
+          throw error;
+        }
       };
 
       const step = (id, failed) => {
@@ -4927,17 +4940,24 @@
      * 各国税率：/countries 的 laws.vat / laws.import_taxes，顺带把工资法
      * （laws.work_tax / laws.minimum_wage）也存下来给「税费」子面板用，不多发请求。
      * 只在真正需要时拉一次，结果在页面内缓存，失败 60 秒内不重试（由 apiCache 冷却）。
-     * 解析结果为空时同样把页面级条目丢掉：留着一个「什么都没有」的永久条目，
-     * 销售视图会一直按 0 税率估算。
+     * 解析结果为空时条目与解析结果一起丢掉：留着一个「什么都没有」的永久条目，
+     * 销售视图会一直按 0 税率估算；只丢条目不丢解析结果，`taxesKnown` 又一直是真，
+     * 销售视图从此不再重试。两者都清掉才算回到「还没读到」。
      */
     function applyTaxes(entry) {
       if (!entry) return taxes;
       if (entry !== taxesEntry) {
         const parsed = parseTaxes(entry.value);
+        if (!parsed.taxes.size) {
+          taxes = null;
+          wageLaws = null;
+          taxesEntry = null;
+          apiCache.invalidate(TAXES_KEY);
+          return taxes;
+        }
         taxes = parsed.taxes;
         wageLaws = parsed.wageLaws;
         taxesEntry = entry;
-        if (!taxes.size) apiCache.invalidate(TAXES_KEY);
       }
       return taxes;
     }
@@ -10875,6 +10895,13 @@
                   requests += 1;
                 }
                 const entry = await readPage(countryId, page);
+                // null = 请求在途期间缓存被 invalidate / clear（结果作废）：
+                // 按这一页读取失败处理，别静默算成「这个国家没有岗位」。
+                if (!entry) {
+                  const dropped = new Error('DROPPED');
+                  dropped.code = 'DROPPED';
+                  throw dropped;
+                }
                 // 这一页真实的缓存时间（命中 2 分钟缓存时也要如实报旧）
                 const hit = apiCache.peek(pageKey);
                 if (hit && (!oldestAt || hit.at < oldestAt)) oldestAt = hit.at;

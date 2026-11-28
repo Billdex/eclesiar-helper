@@ -55,6 +55,7 @@ key 直接暴露在调试接口里，所以前缀有意义：`/market/coin/get`�
 
 - `epoch` 全局代数，`clear()` 时 +1；`prefixStamps` 按前缀记代数，`invalidate(prefix)` 时 +1。
 - 请求发出时记下 `stampOf(key)`，回来时对不上就丢弃结果（`ensure` 返回 `null`，数据源按「作废」处理，不能当成功值）。
+- `invalidate(prefix)` 顺手把匹配的在途登记从 `inflight` 里摘掉（不 abort，请求照常跑完）：否则之后同 key 的 `ensure` / `refresh` 会合并进那条注定被丢弃的请求，拿到 `null` 却没有真正重发。
 - 前缀匹配只认**接口边界**：`key === prefix`，或 `prefix` 后面紧跟 `?`。`/countries` 是 `/countries/summary` 的字符串前缀，但它们不是同一份数据，直接 `indexOf` 会让「税率解析为空就丢弃条目」顺手把国家清单删掉。`invalidate` / `watch` / `stampOf` 三处共用同一个判定。
 
 `clear(keepPage)`：`keepPage=true` 保留 `ttl === Infinity` 的页面级条目（国家清单、税率与凭据无关），其余全删；`keepPage=false`（`destroy()`）连统计一起归零。
@@ -85,6 +86,8 @@ profileFeed.reset();    // 清技能等级
 
 「无挂单 / 无地区 / 空岗位页」用 `opts.empty` 标记成条目，与「没加载过」严格区分。这是 `coinBook` 能回答「这个币种确实没人挂单」而不是反复重问的前提。
 
+页面级的国家清单与税率是特例：解析为空说明「数据缺失」而不是「确实没有」，两条都直接丢条目并清掉解析结果（见 §3.2），不按有效空结果长期留着。
+
 ### 2.6 变更通知
 
 `apiCache.watch(test, fn)`：`test` 是前缀字符串（认接口边界，见 §2.3）或谓词；`writeEntry` / `invalidate` / `clear` 之后 `emitKey(key)`，**按 `requestAnimationFrame` 合并**——同一帧写 90 个 key，订阅者只被叫一次。只有环境里没有 `requestAnimationFrame` 时才退回 `setTimeout`；后台标签页里 rAF 会被浏览器暂停，通知会推迟到标签页重新可见，这是刻意的（界面不可见时重绘没有意义）。
@@ -102,7 +105,7 @@ profileFeed.reset();    // 清技能等级
 | `ensure(key, loader, opts)` | 命中即返回；同 key 合并；冷却期 reject |
 | `refresh(key, loader, opts)` | 绕过 TTL，复用在途；失败保留旧值；缺 `opts` 时沿用上次登记的口径 |
 | `watch(test, fn)` | key 级变更订阅，返回退订函数 |
-| `invalidate(prefix)` | 按前缀删除（丢弃旧数据） |
+| `invalidate(prefix)` | 按前缀删除条目与在途登记（丢弃旧数据；在途请求不 abort，但不会再被合并） |
 | `clear(keepPage)` | 整体清空 |
 | `stats()` / `report(label)` / `resetStats()` | 调试统计 |
 
@@ -120,6 +123,7 @@ profileFeed.reset();    // 清技能等级
   - 3 并发 + 60ms 间隔；命中的币种跳过间隔。
   - 首次失败后**串行补跑一次**（`refresh`，绕过冷却），429 直接跳过；补跑最多 8 个，其余直接算失败（失败面很大时多半是整体故障，逐个补只会拖长等待），两侧 key 都会列进 `failedKeys`。
   - 失败时保留旧值，面板继续显示上一次成功的数据。
+  - `ensure` / `refresh` 返回 `null`（请求在途期间被 `invalidate` / `clear`，结果作废）时按该币种失败处理（`DROPPED`），不计为成功。
 - `lastBatch = { startedAt, okKeys, okAt }`：按**本轮成功的货币**覆盖式更新（失败项剔除，长期失败的币种不会冻结「更新于」）；整批全失败时保留上一次。`oldestAt(ids)` 据此给「更新于」。
 - 复位：`reset()`（凭据变化 / destroy）标记旧批次取消并清 `lastBatch`；批次收尾带 `batch === handle` 守卫，旧批次不会回写。
 
@@ -127,6 +131,7 @@ profileFeed.reset();    // 清技能等级
 
 - `/countries/summary` 与 `/countries` 都是**页面级**（`ttl: 'page'`），换凭据时保留；解析结果（国家数组、税率 `Map`、工资法 `Map`）用**条目对象身份**做版本，条目换了才重新解析。
 - 入口分两个口径：`ensureCountries` / `ensureTaxes`（命中 TTL）与 `refreshCountries` / `refreshTaxes`（绕过 TTL）；`loadCountries(mode)` 是统一入口，刷新失败且手里有旧清单时退回旧清单并置 `countriesStale`。
+- 解析结果为空（`/countries` 一份能用的 `laws` 都没有）时，条目与解析结果一起清掉：`taxes` / `wageLaws` 置 `null`、`taxesKnown` 回到 `false`，下次 `ensureTaxes` 重新请求。只 `invalidate` 不清态会让 `taxesKnown` 恒为真，`loadTaxes()` 直接返回，销售视图从此不再重试。
 - `quotes` 只是渲染快照（含 `pending` / `error` 行），数据一律回 `coinBook` 读，不是第二层缓存。
 - `run(mode)` 的两种路径：
   - **全部命中**（`mode === 'ensure'` 且每个币种 `ready`）：直接从挂单簿拼 `quotes`，不置 `loading`、不显示进度、不发请求。行集合没变时**逐行比对首档价 / 状态 / 数据时间**，只重绘真正变了的行（只比 id 会让别处补拉后的旧价、甚至上一轮的「拉取失败」一直挂着）。
@@ -145,7 +150,7 @@ profileFeed.reset();    // 清技能等级
 - `/market/get?countryid=…`，10 分钟，解析结果是 `Map<name#quality, {price, supply}>`；空 `Map` 记为 `empty`。
 - `run(mode)` 逐国 `ensure` / `refresh`，单国失败时若手里有旧值就继续显示；抓完 `goodsFeed.publish(entries)` 给市场页标注算「比全球最低贵多少」。
 - 两个时间要分开：
-  - `updatedAt`：这屏数据里**最旧**的市场 key 时间，用于展示；
+  - `updatedAt`：这屏数据里**最旧**的市场 key 时间，用于展示；一条都没读到（整轮全失败）时退回本轮检查时刻，只为让状态栏有一句可读的「刚检查过」，不参与任何新鲜度判断。工业 / 税费 / 岗位页同口径；
   - `checkedAt`：本轮检查结束时刻，只用于「多久之后再自动拉一轮」的调度。
 - `ensure(maxAge)`：`checkedAt` 在有效期内且 `entries` 非空就直接返回；刚失败过 60 秒内不自动重试（手动刷新不受限）。
 - `entries` 每轮整表重建，没有做 `structural sharing`。
@@ -163,7 +168,8 @@ profileFeed.reset();    // 清技能等级
 - `pagination` 在响应根上（`call` 传 `full`），`total_records === 0` 直接当空结果。
 - 硬上限：每国 10 页、整轮 300 次请求；计数用 `apiCache.fresh`，过期的页照样会重新请求、照样计入。
 - 提前停止：接口按薪资降序，门槛（默认 1，空值 / 非法值回退 1）逐页比较，某页最低已低于门槛就不再请求后续页；汇率缺失的页不据此判断。
-- 「更新于」取本轮读过的页里**最旧的缓存时间**（`apiCache.peek(pageKey).at`），命中 2 分钟缓存时不会谎报成「刚刚」。
+- 单页返回 `null`（请求在途期间缓存被 `invalidate` / `clear`）按该页读取失败处理，不当作「这个国家没有岗位」。
+- 「更新于」取本轮读过的页里**最旧的缓存时间**（`apiCache.peek(pageKey).at`），命中 2 分钟缓存时不会谎报成「刚刚」；一页都没读到（没有任何页 key）时才退回本轮时刻。
 
 ## 4. TTL 总表
 
@@ -186,7 +192,7 @@ profileFeed.reset();    // 清技能等级
 
 玩家侧只有三个入口，都不轮询接口：
 
-1. **`ctx.onShow`**：面板每次打开、切到某个标签时触发一次。汇率补读账号 + 行情（行情过期才拉），市场补读位置 + 快照，税费 / 工作只补读账号，设置页核对凭据并刷新用量。工商子面板在「切回已挂载的子标签」时触发，首次由 mount 自己读。
+1. **`ctx.onShow`**：面板每次打开、切到某个标签时触发一次。汇率补读账号 + 行情（行情过期才拉），市场补读位置 + 快照，税费 / 工作只补读账号，设置页核对凭据并刷新用量。顶层标签**首次挂载**时，`mount` 自己的读取与 `onShow` 回调会在同一次激活里先后各跑一次（`activateTab` 先 `mount` 再派发），靠 `apiCache` 的 TTL / in-flight 合并保证不多发请求；工商子面板有 `fresh` 判断，首次只由 `mount` 读。
 2. **面板上的刷新按钮**：一律 `refresh` 口径（§6）。
 3. **`marketBadge` 的 60 秒本地重扫**（仅游戏商品市场页、仅前台）：只重算本地 DOM，**不发请求**；是否补拉由 10 分钟 TTL 决定，补拉失败退避 5 分钟。
 
@@ -211,14 +217,15 @@ profileFeed.reset();    // 清技能等级
 
 - 回调里**只读数据、只重绘**，不要再发起请求（否则容易自己触发自己）。
 - 值没变就不要重绘：`applyHere` / `applyPlayer` / `applyFields` 都先比较再决定。
-- 必须成对退订：面板用 `ctx.onDestroy`，页面级注入用 `stop()`；`destroy()` 后 `cache.stats().watchers` 必须为 0。
+- 必须成对退订：面板用 `ctx.onDestroy`，页面级注入用 `stop()`；`destroy()` 后 `cache.stats().watchers` 必须为 0（它只统计 `apiCache.watch`，`playerFeed.watch` 也走这里）。
+- `fxFeed` / `goodsFeed` / `goodsAuto` 的 `subscribe` 与 `apiClient.onAuth` 是模块级注册，随实例终态一起失效（`destroy()` 后只能刷页面），`stop()` 不逐个退订；它们的回调一律先看 `running` / `alive` / `enabled` 再动作。
 
 ## 6. 刷新语义
 
 | 动作 | 语义 | 谁用 |
 | --- | --- | --- |
 | `refresh` | 绕过 TTL 重新请求；成功覆盖；**失败保留旧值**并标 `stale` | 面板刷新按钮 |
-| `invalidate(prefix)` | **删除**条目，下次 `ensure` 才重新请求 | 凭据变化、`destroy()`、明确丢弃旧数据 |
+| `invalidate(prefix)` | **删除**条目（含在途登记，见 §2.3），下次 `ensure` 才重新请求 | 凭据变化、`destroy()`、明确丢弃旧数据 |
 | `clear(keepPage)` | 整体清空 | `destroy()`（不保留） / 换凭据（保留页面级） |
 
 各按钮的实际请求量：
@@ -226,10 +233,12 @@ profileFeed.reset();    // 清技能等级
 | 按钮 | 实际动作 | 请求量 |
 | --- | --- | --- |
 | 汇率「刷新行情」 | `loadCountries('refresh')` + `coinBook.load(全部币种, refresh)` | 币种数 × 2 + 1 |
-| 市场「刷新行情」 | `loadCountries('refresh')` + 逐国 `refresh('/market/get')`（销售模式另刷税率） | 国家数 + 1（+1） |
-| 工业「刷新数据」 | `loadCountries('refresh')` + 逐国 `regionFeed.refresh` | 国家数 + 1 |
+| 市场「刷新行情」 | `loadCountries('refresh')` + 逐国 `refresh('/market/get')` + 逐国领土检查（命中 10 分钟缓存则为 0） | 国家数 + 1 + 领土请求数 |
+| 工业「刷新数据」 | `loadCountries('refresh')` + 逐国 `regionFeed.refresh` + 法规（清单缺 `laws` 时）+ 行情（按 TTL） | 国家数 + 1（+1） |
 | 税费「刷新数据」 | 清单 / 税率 refresh + 行情按 TTL + 逐国 `regionFeed.refresh` | 同工业 |
-| 工作「刷新岗位」 | `loadCountries('refresh')` + 逐页 `refresh('/market/jobs/get')` | 国家数 × 页数 + 1 |
+| 工作「刷新岗位」 | `loadCountries('refresh')` + 逐页 `refresh('/market/jobs/get')` | 国家数 × 页数 + 1（整轮硬上限 300） |
+
+表里只算这条动作**必然**发出的请求：行情 / 账号 / 领土都吃共享缓存，缓存已经新鲜时为 0。所以市场 / 工业 / 税费的「刷新」在汇率缓存是冷的时候，还会顺带触发一整轮 `币种数 × 2` 的换汇请求，实际量会明显高于表内数字。
 
 刷新失败时列表不清空，状态栏说明「M 个拉取失败（显示旧数据）」；`COOLDOWN` 会被翻成「上次请求失败，冷却中，约 N 秒后可重试」。
 
