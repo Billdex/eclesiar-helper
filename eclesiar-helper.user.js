@@ -8653,6 +8653,429 @@
     };
   })();
 
+  /* -------- 9.4a1c 公司管理页工资折金 -------- */
+
+  /**
+   * 只在游戏的公司管理页（/factories 的「管理」弹层、/business/{id} 的「员工」区，
+   * 两处是同一套工资块）给两处工资补一个「≈ 多少黄金」的只读小字：
+   *  1. 表头「工资总额每天最多 45 CNY」的金额右侧；
+   *  2. 每个岗位行原始薪资（「10 CNY」）与「实得 9」之间。
+   *
+   * 规则同市场页 / 工作页标注（AGENTS.md 硬约束 3 的白名单，已登记）：
+   *  - 只追加插件自己的只读节点（data-eh-wage-gold），不改游戏原有节点、文本、按钮与事件；
+   *    行内徽标是插在「修改工资」按钮里、原始薪资与「实得」两行之间的只读节点
+   *    （pointer-events:none，点击仍落到按钮自己的改薪逻辑）——这两个数字都在按钮内部，
+   *    放到「实得」下面会被误读成税后金额；
+   *  - 注入前先查重、写内容前先比对 key，React 重渲染后自动补回；
+   *  - 离开页面 / 关掉「显示金价换算」/ destroy() 时全部移除，观察器与订阅一起断开；
+   *  - 认不出币种、拿不到汇率、没有凭据时静默跳过，不循环重试。
+   *
+   * 数据：金额与货币代码读页面文本（行按钮的 aria-label「修改工资 · 10 CNY」、表头那句），
+   * 代码 → id 走国家清单（fxFeed.ensureCountries，页面级 apiCache 条目）。
+   * 口径：**用黄金买这笔法币要花多少**，吃别人的卖单（coinBook 的 SELL 方向 = fxFeed.rateFor），
+   * 与「商品采购」一致；工资按每天计（表头本来就写「每天」）。
+   * 开关跟随设置页的「显示金价换算」（与 marketBadge / workGold 同一个选项）。
+   */
+  const wageGold = (() => {
+    const ATTR = 'data-eh-wage-gold';
+    const SCAN_DELAY = 150;
+    const WARMUP_GAP = 2000;
+    const WARMUP_TRIES = 10;
+    /** 页面静止时的低频重扫：只重算本地 DOM，是否补拉由 10 分钟 TTL 与退避决定。 */
+    const IDLE_SCAN_MS = 60 * 1000;
+    /** 补拉节流 / 失败退避：页面重扫很频繁，别让它变成对故障接口的持续轮询。 */
+    const RATE_KICK_MS = 60 * 1000;
+    const RATE_RETRY_MS = 5 * 60 * 1000;
+    /** 表头那句：「工资总额每天最多 45 CNY」。 */
+    const TOTAL_RE = /^工资总额[^\d]*([\d.,]+)\s*([A-Z]{3,5})/;
+    /** 岗位行工资按钮的 aria-label：「修改工资 · 10 CNY」。 */
+    const WAGE_LABEL_RE = /^(?:修改工资|Edit\s+wage)\s*[·・:：]?\s*([\d.,]+)\s*([A-Z]{3,5})/i;
+    const WAGE_ANY_RE = /^(?:修改工资|Edit\s+wage)/i;
+    const AMOUNT_RE = /^\d{1,3}(?:[,\s]\d{3})*(?:\.\d+)?$/;
+    const CODE_RE = /^[A-Z]{3,5}$/;
+    const FONT =
+      'font:600 11px/1.2 -apple-system,BlinkMacSystemFont,"PingFang SC",' +
+      '"Hiragino Sans GB","Microsoft YaHei",sans-serif;letter-spacing:.01em;' +
+      'white-space:nowrap;pointer-events:none;';
+
+    let running = false;
+    let observer = null;
+    let timer = 0;
+    let idleTimer = 0;
+    let warmTimer = 0;
+    let warmTries = 0;
+    /** 货币代码 → 货币 id；只有 /countries/summary 里有这份映射，拉一次就够。 */
+    let currencyMap = null;
+    let currencyAsked = false;
+    /** 换汇挂单的订阅：别的页面刷新了汇率，这里立刻重画。 */
+    let offRates = null;
+    /** 币种 id → 下次允许补拉的时间。 */
+    const rateKick = new Map();
+    /** 已在调试日志里报过「未识别」的货币代码，避免每轮重扫反复刷屏。 */
+    const unknownCodes = new Set();
+
+    /**
+     * 只在公司管理页标注；别的页面出现同样的工资文案也不碰。
+     * 同一套工资块出现在两个地址：公司列表 /factories（点「管理」打开的弹层）
+     * 与公司详情 /business/{id}（「员工」区），两处都算「公司管理」。
+     */
+    const routeIsFactory = () => {
+      const path = route.current.split(/[?#]/)[0];
+      return /(^|\/)factories(\/|$)/.test(path) || /(^|\/)business\/\d+(\/|$)/.test(path);
+    };
+
+    /**
+     * 货币代码 → 货币 id：走 fxFeed.ensureCountries（底层 apiCache 页面级条目），
+     * 并发合并、失败冷却都在那边，这里不自建 promise 与重试计时。
+     */
+    function ensureCurrencyMap() {
+      if (currencyMap || currencyAsked) return;
+      if (apiClient.state !== 'ok') return;
+      currencyAsked = true;
+
+      fxFeed
+        .ensureCountries()
+        .then((list) => {
+          const map = new Map();
+          fxCurrencies(list).forEach((entry) => map.set(entry.code.toUpperCase(), entry.id));
+          currencyMap = map;
+          log('工资折金：国家清单已就绪', map.size + ' 种货币');
+          schedule();
+        })
+        .catch((err) => {
+          // 凭据没到 / 冷却中：下次扫描再试；冷却本身由 apiCache 管
+          currencyAsked = false;
+          log('工资折金：国家清单读取失败', err && (err.message || err.code));
+        });
+    }
+
+    function currencyIdOf(code) {
+      if (!currencyMap) {
+        ensureCurrencyMap();
+        return 0;
+      }
+      return currencyMap.get(String(code).toUpperCase()) || 0;
+    }
+
+    /**
+     * 黄金/单位货币（用黄金买这笔法币，吃别人的卖单）；null = 没有卖单；
+     * undefined = 还没拉到（含刚失败进冷却），先不画。
+     * 数据直接读 coinBook（与「汇率」面板共用同一套 key，10 分钟）：
+     *  - 命中缓存：直接用；
+     *  - 已过期：先拿旧值顶上，同时补一次请求（按币种节流）；
+     *  - 完全没有：补一次请求，这一轮先不画。
+     */
+    function rateOf(id) {
+      const entry = coinBook.side(id, 'SELL');
+      const priceOf = (hit) => (hit.value.length ? hit.value[0].price : null);
+      const expired = Boolean(entry) && Date.now() - entry.at >= API_TTL.coin;
+      if (entry && !expired) return priceOf(entry);
+      if (apiClient.state !== 'ok') return entry ? priceOf(entry) : undefined;
+
+      const now = Date.now();
+      if (now < (rateKick.get(id) || 0)) return entry ? priceOf(entry) : undefined;
+      rateKick.set(id, now + RATE_KICK_MS);
+      coinBook.ensureMany([id]).then(schedule, (err) => {
+        rateKick.set(id, Date.now() + RATE_RETRY_MS);
+        log('工资折金：换汇卖单补拉失败', (err && err.code) || (err && err.message) || err);
+        schedule();
+      });
+      return entry ? priceOf(entry) : undefined;
+    }
+
+    /**
+     * 表头：叶子 span 的文本就是「工资总额每天最多 45 CNY」。
+     * 徽标挂到它的父节点（那一行 <p>）末尾，跟金额同一行。
+     */
+    function findTotal() {
+      const nodes = document.body ? document.body.querySelectorAll('span') : [];
+      for (let i = 0; i < nodes.length; i += 1) {
+        const el = nodes[i];
+        if (el.children.length) continue;
+        const text = (el.textContent || '').trim();
+        const match = TOTAL_RE.exec(text);
+        if (!match) continue;
+        const host = el.parentElement;
+        if (!host) continue;
+        const amount = Number(match[1].replace(/[,\s]/g, ''));
+        if (!(amount > 0)) continue;
+        return { host, amount, code: match[2].toUpperCase(), text };
+      }
+      return null;
+    }
+
+    /**
+     * 岗位行：靠工资按钮的 aria-label 认（「修改工资 · 10 CNY」），
+     * 不去猜游戏的 class；aria-label 哪天不带金额了，退回读按钮里的「数字 + 币种」两个 span。
+     */
+    function readWage(btn) {
+      const label = btn.getAttribute('aria-label') || '';
+      const match = WAGE_LABEL_RE.exec(label);
+      if (match) {
+        const amount = Number(match[1].replace(/[,\s]/g, ''));
+        if (amount > 0) return { amount, code: match[2].toUpperCase() };
+      }
+      if (!WAGE_ANY_RE.test(label)) return null;
+
+      let amount = 0;
+      let code = '';
+      const spans = btn.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i += 1) {
+        const text = (spans[i].textContent || '').trim();
+        if (!amount && AMOUNT_RE.test(text)) amount = Number(text.replace(/[,\s]/g, ''));
+        else if (!code && CODE_RE.test(text)) code = text;
+      }
+      return amount > 0 && code ? { amount, code } : null;
+    }
+
+    function findRows() {
+      const out = [];
+      const buttons = document.body ? document.body.querySelectorAll('button[aria-label]') : [];
+      for (let i = 0; i < buttons.length; i += 1) {
+        const btn = buttons[i];
+        const wage = readWage(btn);
+        if (!wage) continue;
+        const host = btn.parentElement;
+        if (!host) continue;
+        out.push({ host, btn, amount: wage.amount, code: wage.code });
+      }
+      return out;
+    }
+
+    /** 表头徽标：行内小字，跟在金额后面。 */
+    function ensureTotalBadge(host) {
+      let badge = host.querySelector('[' + ATTR + ']');
+      if (badge) return badge;
+      badge = document.createElement('span');
+      badge.setAttribute(ATTR, '');
+      badge.style.cssText = 'display:inline-flex;align-items:center;gap:3px;margin-left:6px;' + FONT;
+      host.appendChild(badge);
+      return badge;
+    }
+
+    /** 「实得 X」那一行：折金要贴在它的上方（原始薪资的下方），所以得插进按钮里。 */
+    function netLineOf(btn) {
+      for (let i = 0; i < btn.children.length; i += 1) {
+        if (/^实得/.test((btn.children[i].textContent || '').trim())) return btn.children[i];
+      }
+      return null;
+    }
+
+    /**
+     * 行内徽标：插在「原始薪资」与「实得」两行之间，紧跟税前数字——放到「实得」下面
+     * 会被当成税后金额。节点只读、pointer-events:none：点击照旧落到按钮自己的改薪逻辑上。
+     */
+    function ensureRowBadge(host, btn) {
+      let badge = host.querySelector('[' + ATTR + ']');
+      if (badge) return badge;
+      badge = document.createElement('div');
+      badge.setAttribute(ATTR, '');
+      badge.style.cssText =
+        'display:flex;justify-content:flex-end;align-items:center;gap:3px;margin-top:1px;' +
+        'font:600 10.5px/1.2 -apple-system,BlinkMacSystemFont,"PingFang SC",' +
+        '"Hiragino Sans GB","Microsoft YaHei",sans-serif;letter-spacing:.01em;' +
+        'white-space:nowrap;pointer-events:none;';
+      btn.insertBefore(badge, netLineOf(btn));
+      return badge;
+    }
+
+    /** 写内容前先比对 key：内容没变就不动 DOM，免得自己触发的 MutationObserver 空转。 */
+    function paintBadge(badge, key, tone, title, fill) {
+      if (badge.getAttribute('data-key') === key) return;
+      badge.setAttribute('data-key', key);
+      badge.style.color = tone === 'muted' ? '#7d8ba0' : '#e8b14a';
+      badge.textContent = '';
+      fill(badge);
+      badge.title = title;
+    }
+
+    /**
+     * 画一处标注，返回该徽标（没画出来返回 null，不留空节点）：
+     * 认不出币种 / 汇率还没到（含失败冷却）都直接跳过，等下一轮重扫。
+     */
+    function paintOne(kind, host, btn, amount, code, label) {
+      const id = currencyIdOf(code);
+      if (!id) {
+        if (!unknownCodes.has(code)) {
+          unknownCodes.add(code);
+          log('工资折金：货币未识别', code, '国家清单=' + (currencyMap ? currencyMap.size : '未就绪'));
+        }
+        return null;
+      }
+
+      const rate = rateOf(id);
+      if (rate === undefined) return null;
+
+      const badge = kind === 'total' ? ensureTotalBadge(host) : ensureRowBadge(host, btn);
+      if (!(rate > 0)) {
+        paintBadge(badge, 'none:' + code, 'muted', '该货币暂无换汇卖单，无法把工资折算成黄金', (node) => {
+          node.textContent = '暂无换汇卖单';
+        });
+        return badge;
+      }
+
+      const gold = amount * rate;
+      const title =
+        label +
+        ' ' +
+        fxPrice(amount) +
+        ' ' +
+        code +
+        ' × 买币最优卖单价 ' +
+        fxPrice(rate) +
+        ' 金/单位货币 = ' +
+        fxGold(gold) +
+        ' 金/天（按当前最优卖单估算，未计换汇深度与手续费）';
+
+      paintBadge(badge, 'gold:' + amount + '|' + code + '|' + gold, 'gold', title, (node) => {
+        node.appendChild(document.createTextNode('≈ ' + fxGold(gold) + ' '));
+        node.appendChild(buildGoldIcon(kind === 'row' ? 10 : 11));
+      });
+      return badge;
+    }
+
+    function paintAll() {
+      if (!running || !document.body) return;
+      const live = new Set();
+
+      const total = findTotal();
+      if (total) {
+        const badge = paintOne('total', total.host, null, total.amount, total.code, '工资总额每天最多');
+        if (badge) live.add(badge);
+      }
+
+      const rows = findRows();
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i];
+        const badge = paintOne('row', row.host, row.btn, row.amount, row.code, '该岗位每天工资');
+        if (badge) live.add(badge);
+      }
+
+      // 行被删、工资按钮被整块换掉时留下的残留徽标，顺手清掉（只删自己的节点）
+      document.querySelectorAll('[' + ATTR + ']').forEach((node) => {
+        if (!live.has(node)) node.remove();
+      });
+    }
+
+    function schedule() {
+      if (!running || timer) return;
+      timer = setTimeout(() => {
+        timer = 0;
+        paintAll();
+      }, SCAN_DELAY);
+    }
+
+    /**
+     * 页面上任何变化（工资改动、切标签、列表重排）都重扫一次：
+     * 自己的写入在下一轮就因 key 相同而不再改动，不会空转。
+     */
+    function onMutations() {
+      if (!running) return;
+      schedule();
+    }
+
+    /**
+     * 进页面先画一遍。工资块先渲染、国家清单 / 凭据 / 挂单后到时会一处都标不上，
+     * 所以每 2 秒本地重扫一次，最多 10 次（约 20 秒）；只扫本地 DOM，不发额外请求。
+     */
+    function warmUp() {
+      if (!running) return;
+      paintAll();
+      clearInterval(warmTimer);
+      warmTimer = setInterval(() => {
+        if (!running || warmTries >= WARMUP_TRIES) {
+          clearInterval(warmTimer);
+          warmTimer = 0;
+          return;
+        }
+        warmTries += 1;
+        paintAll();
+        if (warmTries >= WARMUP_TRIES) {
+          clearInterval(warmTimer);
+          warmTimer = 0;
+        }
+      }, WARMUP_GAP);
+    }
+
+    function start() {
+      if (running || !marketBadge.enabled || !document.body || !routeIsFactory()) return;
+      running = true;
+      warmTries = 0;
+      ensureCurrencyMap();
+      if (!idleTimer) {
+        idleTimer = setInterval(() => {
+          if (!running || document.visibilityState !== 'visible') return;
+          schedule();
+        }, IDLE_SCAN_MS);
+      }
+      if (!offRates) {
+        offRates = apiCache.watch('/market/coin/get', () => {
+          if (running) schedule();
+        });
+      }
+      warmUp();
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(onMutations);
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      }
+    }
+
+    function stop() {
+      running = false;
+      if (offRates) {
+        offRates();
+        offRates = null;
+      }
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      clearTimeout(timer);
+      clearInterval(idleTimer);
+      clearInterval(warmTimer);
+      timer = 0;
+      idleTimer = 0;
+      warmTimer = 0;
+      warmTries = 0;
+      // 只删自己加的徽标，游戏原有节点一个不动
+      document.querySelectorAll('[' + ATTR + ']').forEach((node) => node.remove());
+    }
+
+    /** 开关和路由都走这里：不在公司管理页就不挂观察器，避免误标别的页面。 */
+    function sync() {
+      if (!marketBadge.enabled || !booted || destroyed) {
+        stop();
+        return;
+      }
+      if (routeIsFactory()) {
+        start();
+        // 已经挂着观察器时也要重扫一次：SPA 换页可能只改文本不新增节点
+        schedule();
+      } else {
+        stop();
+      }
+    }
+
+    // 汇率到位、首次拿到登录凭据、切换页面、从后台切回来时各补画一次，
+    // 兜住「工资块先渲染、凭据后到」和「工资文本原地更新」这类不新增节点的情况。
+    fxFeed.subscribe((kind) => {
+      if (running && kind === 'done') schedule();
+    });
+    apiClient.onAuth(() => {
+      if (running) schedule();
+    });
+    route.subscribe(sync);
+    on(document, 'visibilitychange', () => {
+      if (running && document.visibilityState === 'visible') schedule();
+    });
+
+    return {
+      start,
+      stop,
+      sync
+    };
+  })();
+
   /* -------- 9.4a2 市场页地区快捷跳转 -------- */
 
   /**
@@ -11885,8 +12308,9 @@
 
       on(badgeToggle, 'change', () => {
         marketBadge.setEnabled(badgeToggle.checked);
-        // 工作页折金跟随同一个开关
+        // 工作页 / 公司管理页折金跟随同一个开关
         workGold.sync();
+        wageGold.sync();
         ctx.log('金价换算', badgeToggle.checked ? '开' : '关');
       });
 
@@ -12411,6 +12835,7 @@
       marketBadge.sync();
       regionJump.sync();
       workGold.sync();
+      wageGold.sync();
       // 整页跳进来时（SPA 没接住的那一档）地址里还带着商品 / 品质意图，补一次消费
       marketJump.start();
       // 「商品市场自动加载比价数据」开启时，启动就预抓一次行情（延迟几秒，先让游戏首屏跑完）
