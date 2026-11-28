@@ -8659,7 +8659,8 @@
    * 只在游戏的公司管理页（/factories 的「管理」弹层、/business/{id} 的「员工」区，
    * 两处是同一套工资块）给两处工资补一个「≈ 多少黄金」的只读小字：
    *  1. 表头「工资总额每天最多 45 CNY」的金额右侧；
-   *  2. 每个岗位行原始薪资（「10 CNY」）与「实得 9」之间。
+   *  2. 每个岗位行原始薪资（「10 CNY」）与「实得 9」之间；
+   *  3. 招聘「你支付」步进器下方（表示这一个岗位每天要花多少金）。
    *
    * 规则同市场页 / 工作页标注（AGENTS.md 硬约束 3 的白名单，已登记）：
    *  - 只追加插件自己的只读节点（data-eh-wage-gold），不改游戏原有节点、文本、按钮与事件；
@@ -8842,6 +8843,39 @@
       return out;
     }
 
+    /**
+     * 招聘「你支付」步进器：金额在 input.value 里（不是文本节点），
+     * 币种优先读 aria-label「你支付 (CNY)」，读不到再退回步进器右侧那个大写代码 span。
+     */
+    function findPay() {
+      const input = document.body ? document.body.querySelector('input[aria-label^="你支付"]') : null;
+      if (!input) return null;
+
+      const amount = Number(String(input.value == null ? '' : input.value).replace(/[,\s]/g, ''));
+      if (!(amount > 0)) return null;
+
+      let code = '';
+      const match = /\(([A-Z]{3,5})\)\s*$/.exec(input.getAttribute('aria-label') || '');
+      if (match) code = match[1];
+
+      const control = input.parentElement;
+      if (!control) return null;
+      if (!code) {
+        const spans = control.querySelectorAll('span');
+        for (let i = 0; i < spans.length; i += 1) {
+          const text = (spans[i].textContent || '').trim();
+          if (CODE_RE.test(text)) {
+            code = text;
+            break;
+          }
+        }
+      }
+
+      const host = control.parentElement;
+      if (!code || !host) return null;
+      return { host, amount, code };
+    }
+
     /** 表头徽标：行内小字，跟在金额后面。 */
     function ensureTotalBadge(host) {
       let badge = host.querySelector('[' + ATTR + ']');
@@ -8879,6 +8913,18 @@
       return badge;
     }
 
+    /** 招聘「你支付」徽标：挂在步进器下方（那一列容器的末尾），右对齐成一行小字。 */
+    function ensurePayBadge(host) {
+      let badge = host.querySelector('[' + ATTR + ']');
+      if (badge) return badge;
+      badge = document.createElement('div');
+      badge.setAttribute(ATTR, '');
+      badge.style.cssText =
+        'display:flex;justify-content:flex-end;align-items:center;gap:3px;margin-top:6px;' + FONT;
+      host.appendChild(badge);
+      return badge;
+    }
+
     /** 写内容前先比对 key：内容没变就不动 DOM，免得自己触发的 MutationObserver 空转。 */
     function paintBadge(badge, key, tone, title, fill) {
       if (badge.getAttribute('data-key') === key) return;
@@ -8906,7 +8952,12 @@
       const rate = rateOf(id);
       if (rate === undefined) return null;
 
-      const badge = kind === 'total' ? ensureTotalBadge(host) : ensureRowBadge(host, btn);
+      const badge =
+        kind === 'total'
+          ? ensureTotalBadge(host)
+          : kind === 'pay'
+            ? ensurePayBadge(host)
+            : ensureRowBadge(host, btn);
       if (!(rate > 0)) {
         paintBadge(badge, 'none:' + code, 'muted', '该货币暂无换汇卖单，无法把工资折算成黄金', (node) => {
           node.textContent = '暂无换汇卖单';
@@ -8948,6 +8999,12 @@
       for (let i = 0; i < rows.length; i += 1) {
         const row = rows[i];
         const badge = paintOne('row', row.host, row.btn, row.amount, row.code, '该岗位每天工资');
+        if (badge) live.add(badge);
+      }
+
+      const pay = findPay();
+      if (pay) {
+        const badge = paintOne('pay', pay.host, null, pay.amount, pay.code, '该岗位每天工资');
         if (badge) live.add(badge);
       }
 
@@ -9068,6 +9125,31 @@
     on(document, 'visibilitychange', () => {
       if (running && document.visibilityState === 'visible') schedule();
     });
+    // 招聘「你支付」的金额是 <input value>：输入与点增减按钮都不产生 DOM 文本变化，
+    // 这里按玩家操作补一次重扫（只读，不拦事件、不改输入框）
+    on(
+      document,
+      'input',
+      (event) => {
+        if (!running) return;
+        const target = event.target;
+        if (target && target.getAttribute && /^你支付/.test(target.getAttribute('aria-label') || '')) schedule();
+      },
+      true
+    );
+    on(
+      document,
+      'click',
+      (event) => {
+        if (!running) return;
+        const target = event.target;
+        const btn = target && target.closest ? target.closest('button[aria-label]') : null;
+        if (!btn || !/^(增加|减少)$/.test(btn.getAttribute('aria-label') || '')) return;
+        // 等 React 把新金额写进 input.value 再扫
+        setTimeout(schedule, 60);
+      },
+      true
+    );
 
     return {
       start,
