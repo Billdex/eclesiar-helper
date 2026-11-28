@@ -3360,10 +3360,20 @@
      */
     let epoch = 0;
     const prefixStamps = new Map();
+    /**
+     * 前缀匹配只认「接口边界」：完全相等，或后面紧跟参数分隔符 `?`。
+     * 不能直接用 indexOf：`/countries` 是 `/countries/summary` 的字符串前缀，
+     * 但它们不是同一份数据——`invalidate('/countries')` 会顺手把国家清单删掉。
+     */
+    const matchesPrefix = (item, prefix) => {
+      if (!prefix) return true;
+      if (item === prefix) return true;
+      return item.indexOf(prefix) === 0 && item.charAt(prefix.length) === '?';
+    };
     const stampOf = (item) => {
       let signature = String(epoch);
       prefixStamps.forEach((value, prefix) => {
-        if (item.indexOf(prefix) === 0) signature += '|' + prefix + '@' + value;
+        if (matchesPrefix(item, prefix)) signature += '|' + prefix + '@' + value;
       });
       return signature;
     };
@@ -3411,7 +3421,8 @@
 
     /**
      * 订阅「某个 key 的缓存变了」。test 可以是前缀字符串，也可以是 (key) => boolean；
-     * 回调收到本帧内变化的 key 数组（同一帧里几十个 key 只叫一次）。
+     * 字符串按接口边界匹配（`/market/coin/get` 命中 `…?currency_id=…`，但 `/countries`
+     * 不会命中 `/countries/summary`）。回调收到本帧内变化的 key 数组（同一帧里几十个 key 只叫一次）。
      * 只用来驱动界面重绘：回调里只读数据，别再发请求，否则容易自己触发自己。
      */
     const watchers = new Set();
@@ -3454,7 +3465,7 @@
       const match =
         typeof test === 'function'
           ? test
-          : (item) => item.indexOf(String(test == null ? '' : test)) === 0;
+          : (item) => matchesPrefix(item, String(test == null ? '' : test));
       const item = { test: match, fn };
       watchers.add(item);
       return () => watchers.delete(item);
@@ -3597,6 +3608,7 @@
     /**
      * 按前缀删除（下次 ensure 才会重新请求）。这是「丢弃旧数据」，
      * 只适用于凭据变化 / 明确要求重抓；面板上的「刷新」请用 refresh*。
+     * 前缀认接口边界（见 matchesPrefix），不会因为 `/countries` 把 `/countries/summary` 一起删掉。
      */
     function invalidate(prefix) {
       const wanted = prefix == null || prefix === '' ? null : String(prefix);
@@ -3606,13 +3618,13 @@
       if (wanted) prefixStamps.set(wanted, (prefixStamps.get(wanted) || 0) + 1);
       else epoch += 1;
       [...entries.keys()].forEach((item) => {
-        if (wanted && item.indexOf(wanted) !== 0) return;
+        if (!matchesPrefix(item, wanted)) return;
         entries.delete(item);
         dropped.push(item);
         removed += 1;
       });
       [...failures.keys()].forEach((item) => {
-        if (wanted && item.indexOf(wanted) !== 0) return;
+        if (!matchesPrefix(item, wanted)) return;
         failures.delete(item);
       });
       // 删掉的条目也要通知：订阅方得知道「这份数据没了」，而不是继续显示旧快照
@@ -4659,8 +4671,8 @@
           );
 
           // 失败多半是瞬时网络抖动 / 5xx：串行补一次，仍失败才计入结果。
-          // 429 不补（额度已满，再发只会更糟）；失败面过大时也不补（多半是整体故障，
-          // 逐个补会把「打开面板」拖成几分钟的等待）。
+          // 429 不补（额度已满，再发只会更糟）；补跑最多 RETRY_LIMIT 个——
+          // 失败面很大时多半是整体故障，逐个补只会把「打开面板」拖长，剩下的直接算失败。
           if (!handle.cancelled && failed.length) {
             const skipped = failed.filter((id) => {
               const err = failureCodes.get(id);
@@ -4699,7 +4711,11 @@
           }
 
           handle.failedIds = handle.cancelled ? [] : failed.slice();
-          handle.failedKeys = handle.failedIds.map((id) => sideKey(id, 'SELL'));
+          // 失败是按币种记的（两侧里只要有一侧失败，整行就算失败），所以两侧 key 都列出来
+          handle.failedKeys = handle.failedIds.reduce(
+            (out, id) => out.concat(sideKey(id, 'SELL'), sideKey(id, 'BUY')),
+            []
+          );
 
           // 「最近一次成功」按本轮真正成功的货币覆盖式更新：个别币种长期失败时，
           // 只把它们从集合里剔除，不能让「更新于」永远冻结在上一次整轮成功的时间。
@@ -4716,7 +4732,11 @@
               });
               lastBatch = {
                 startedAt: handle.startedAt,
-                okKeys: okIds.map((id) => sideKey(id, 'SELL')),
+                // 成功的 key 同样按币种成对记，便于调试时对照缓存条目
+                okKeys: okIds.reduce(
+                  (out, id) => out.concat(sideKey(id, 'SELL'), sideKey(id, 'BUY')),
+                  []
+                ),
                 okAt
               };
             }
@@ -4949,6 +4969,9 @@
       }
     }
 
+    /** 首档价格：快路径逐行比对用（整档数组换了引用不等于价格变了）。 */
+    const firstPrice = (levels) => (levels && levels.length ? levels[0].price : null);
+
     /**
      * 跑一轮行情。mode='refresh' 绕过 TTL（点「刷新行情」），'ensure' 命中 10 分钟缓存
      * （打开面板、别的标签要用汇率）。数据一律写进 coinBook，这里只维护 quotes 快照与状态。
@@ -4983,16 +5006,45 @@
               const book = coinBook.quote(item.id);
               if (!book || book.empty) return;
               filled.push(
-                Object.assign({}, item, { asks: book.asks, bids: book.bids, status: 'ok' })
+                Object.assign({}, item, {
+                  asks: book.asks,
+                  bids: book.bids,
+                  at: book.at,
+                  stale: book.stale,
+                  status: 'ok'
+                })
               );
             });
-            // 行集合没变就只刷新状态，别整表重建（切回本页时几乎零动作）
-            const same =
+            const sameRows =
               quotes.length === filled.length &&
               filled.every((item, index) => quotes[index] && quotes[index].id === item.id);
-            if (!same) {
+            if (!sameRows) {
               quotes = filled;
               notify('reset');
+            } else {
+              // 行集合没变就只重绘真正变了的行（切回本页时几乎零动作）。
+              // 不能只比 id：某一侧被别处（市场页标注 / 别的标签）补拉或刷新后，
+              // 只比 id 会让旧价格、甚至上一轮的「拉取失败」一直挂在这一行上。
+              filled.forEach((item, index) => {
+                const view = quotes[index];
+                if (
+                  view.status === 'ok' &&
+                  view.at === item.at &&
+                  view.stale === item.stale &&
+                  firstPrice(view.asks) === firstPrice(item.asks) &&
+                  firstPrice(view.bids) === firstPrice(item.bids)
+                ) {
+                  return;
+                }
+                Object.assign(view, {
+                  asks: item.asks,
+                  bids: item.bids,
+                  at: item.at,
+                  stale: item.stale,
+                  status: 'ok'
+                });
+                notify('row', view);
+              });
             }
             progress = {
               phase: 'idle',
@@ -5071,6 +5123,9 @@
       }
       quote.asks = book.asks;
       quote.bids = book.bids;
+      // 时间戳与 stale 一起落到行上：下次快路径逐行比对时不必整行重绘一遍
+      quote.at = book.at;
+      quote.stale = book.stale;
       quote.status = 'ok';
       notify('row', quote);
     }
@@ -6039,7 +6094,8 @@
     const notify = () => {
       [...listeners].forEach((fn) => {
         try {
-          fn();
+          // 回调直接带来本次的市场全量：订阅方不用再自己回头读 getter
+          fn(markets);
         } catch (err) {
           warn('商品行情订阅回调异常', err);
         }
@@ -7397,14 +7453,8 @@
       // 面板自己做主：有新鲜快照就直接复用，否则拉一轮。与「商品市场自动加载比价数据」无关
       goodsSnapshot.ensure(GOODS_CACHE_MS);
 
-      // 每次切回本页也检查一次：快照过期就补一轮，不需要玩家记得点「刷新行情」
-      const watchPane = new MutationObserver(() => {
-        if (!alive || pane.hidden) return;
-        goodsSnapshot.ensure(GOODS_CACHE_MS);
-      });
-      watchPane.observe(pane, { attributes: true, attributeFilter: ['hidden'] });
-
-      // 每次显示本标签：重读一次所在国（10 秒过期才真请求），快照过期则补一轮
+      // 每次显示本标签：重读一次所在国（10 秒过期才真请求），快照过期则补一轮。
+      // 「什么时候去问」只走 onShow，不再额外观察 pane.hidden（那是同一件事的第二条触发源）。
       ctx.onShow(() => {
         loadHere();
         goodsSnapshot.ensure(GOODS_CACHE_MS);
@@ -7416,7 +7466,6 @@
         offSnap();
         offAuth();
         offPlayer();
-        watchPane.disconnect();
       });
     }
   });
@@ -8203,7 +8252,7 @@
    * 点一下直接打开游戏自己的 /region/{region_id}，不用再从世界地图里一层层找。
    *
    * 数据：GET /country/regions?country_id=…（与商品比价的领土检查、工商面板共用 regionFeed），
-   * 每个国家缓存 5 分钟；没有 data 说明该国已失去全部领土（流亡政府），照实提示。
+   * 每个国家缓存 10 分钟；没有 data 说明该国已失去全部领土（流亡政府），照实提示。
    *
    * DOM：只往页面追加一个带 data-eh-regions 的宿主节点，界面全在自己的 Shadow DOM 里，
    * 不改游戏原有节点、不接管它们的点击；离开市场页 / 关掉开关 / destroy() 时整块移除。
@@ -8663,7 +8712,7 @@
     const INTENT_KEY = 'eh:market-intent';
     const INTENT_TTL = 10 * 60 * 1000;
     const RETRY_MS = 250;
-    // 整页刷新进来时游戏还要拉一轮行情，给足 10 秒
+    // 整页刷新进来时游戏还要拉一轮行情：每个阶段（展开筛选 / 选分类 / 选品质）各给 10 秒
     const MAX_TRIES = 40;
 
     let timer = 0;
@@ -9413,6 +9462,19 @@
                 if (!alive) return;
                 const country = targets[cursor];
                 cursor += 1;
+                // 命中 10 分钟缓存：直接取，不发请求也不等请求间隔（整轮几乎是同步的）。
+                // 否则全部命中时仍会逐国 await + 60ms 间隔 + 逐国重绘进度，
+                // 界面上出现一轮「一个请求都没发却显示正在读取」的假进度。
+                const cached = countriesMode === 'ensure' ? regionFeed.get(country.id) : null;
+                if (cached) {
+                  cached.forEach((region) => {
+                    const row = buildDataRow(country, region);
+                    if (row) next.push(row);
+                  });
+                  progress = { done: progress.done + 1, total: progress.total };
+                  if (alive) paintStatus();
+                  continue;
+                }
                 try {
                   const regions = await pull(country.id);
                   regions.forEach((region) => {
@@ -10310,9 +10372,9 @@
             <input class="eh-input" type="search" data-role="query" placeholder="搜索类型 / 公司 / 国家 / 法币 / 所有者" autocomplete="off" spellcheck="false" aria-label="搜索岗位" />
           </div>
           <div class="eh-job-tools">
-            <label class="eh-job-min-wrap" title="最低税后工资（折合黄金），留空不限">
+            <label class="eh-job-min-wrap" title="最低税后工资（折合黄金）；留空或非法值按 1 金计">
               <span class="eh-job-min-addon">${goldIconHtml('eh-gold-ico--sm')} ≥</span>
-              <input class="eh-input eh-job-min" type="number" step="any" min="0" data-role="min-gold" placeholder="最低税后工资" aria-label="最低税后工资（折合黄金）" />
+              <input class="eh-input eh-job-min" type="number" step="any" min="0" data-role="min-gold" placeholder="默认 1" aria-label="最低税后工资（折合黄金，默认 1）" />
             </label>
             <label class="eh-gd-switch eh-job-filter"><input type="checkbox" data-role="skill-only" /> 仅看符合技能要求</label>
           </div>
@@ -10353,11 +10415,14 @@
 
       const tokenHint = () => authHint().replace('刷新行情', '刷新岗位');
 
-      /** 留空 / 非法 / 负数都当作「不限」，避免拿坏值把列表全过滤掉。 */
+      /**
+       * 门槛始终有值：留空 / 非法 / 负数都回退到 1 金（与挂载时的默认值一致），
+       * 既避免拿坏值把列表全过滤掉，也不会让「清空输入框」悄悄变成不设限。
+       */
       function readMinGold() {
         const raw = String(minGoldEl.value == null ? '' : minGoldEl.value).trim();
         const num = Number(raw);
-        minGold = raw !== '' && Number.isFinite(num) && num >= 0 ? num : null;
+        minGold = raw !== '' && Number.isFinite(num) && num >= 0 ? num : 1;
       }
 
       /** 一行原始数据 → 展示用结构；缺关键数值的行直接丢掉，不显示半截岗位。 */
@@ -10767,6 +10832,8 @@
         let stopped = false;
         let capped = false;
         let cursor = 0;
+        /** 这屏里最旧的一份岗位页缓存时间：「更新于」用它，别拿「本轮结束时刻」冒充新鲜度。 */
+        let oldestAt = 0;
         // 没有岗位的国家可能整个不带 data，allowEmpty 放行；total_records 为 0 也直接当作空结果
         const callOpts = { object: true, full: true, noMethodRetry: true, allowEmpty: true };
         // 空岗位页也是有效结果（empty 标记），2 分钟内不再问同一个国家
@@ -10808,6 +10875,9 @@
                   requests += 1;
                 }
                 const entry = await readPage(countryId, page);
+                // 这一页真实的缓存时间（命中 2 分钟缓存时也要如实报旧）
+                const hit = apiCache.peek(pageKey);
+                if (hit && (!oldestAt || hit.at < oldestAt)) oldestAt = hit.at;
                 const payload = entry && entry.value ? entry.value : null;
                 const pg =
                   payload && payload.pagination && typeof payload.pagination === 'object'
@@ -10856,7 +10926,7 @@
           seen.add(rowKey);
           return true;
         });
-        return { rows, stopped, capped };
+        return { rows, stopped, capped, updatedAt: oldestAt };
       }
 
       /** 打开面板 / 凭据晚到：命中已有页缓存。 */
@@ -10919,7 +10989,8 @@
             rows = result.rows;
             capped = result.capped === true;
             refreshRates();
-            updatedAt = Date.now();
+            // 取各页缓存里最旧的一份；一条岗位都没读到（没有页 key）才退回本轮时刻
+            updatedAt = result.updatedAt || Date.now();
           } catch (err) {
             if (err && err.name === 'AbortError') return;
             error = {
@@ -10954,6 +11025,16 @@
         readMinGold();
         ctx.storage.set('minGold', minGoldEl.value || '');
         // 门槛立即作用于已加载的岗位；提前停止翻页在下一轮抓取（刷新岗位）生效
+        paint();
+        ctx.ui.reposition();
+      });
+
+      // 失焦 / 回车时把空值或非法值回填成实际生效的门槛，别让界面上空着却按 1 金过滤
+      on(minGoldEl, 'change', () => {
+        readMinGold();
+        const shown = String(minGold);
+        if (minGoldEl.value !== shown) minGoldEl.value = shown;
+        ctx.storage.set('minGold', shown);
         paint();
         ctx.ui.reposition();
       });
@@ -11720,30 +11801,16 @@
         ctx.ui.reposition();
       });
 
-      // 「设置」页常驻：进入本页时核对凭据状态并刷新一次用量（切标签、重新打开面板都会触发）
-      const panelEl = pane.closest('.eh-panel');
+      // 「设置」页常驻：进入本页时核对凭据状态并刷新一次用量。
+      // 用 ctx.onShow（面板打开 / 切到本页时触发一次）而不是自己观察 hidden / class——
+      // 「什么时候去问」只留 onShow 一个入口，别再多一条触发源。
       const enterPage = () => {
-        if (pane.hidden) return;
-        if (panelEl && !panelEl.classList.contains('is-open')) return;
+        if (!alive) return;
         syncApi();
         loadUsage();
         ctx.ui.reposition();
       };
-      const watchPane = new MutationObserver(() => {
-        if (!pane.hidden) enterPage();
-      });
-      watchPane.observe(pane, { attributes: true, attributeFilter: ['hidden'] });
-
-      // 只看面板开合，忽略拖动时增删的其它 class
-      let panelOpen = panelEl ? panelEl.classList.contains('is-open') : false;
-      const watchPanel = new MutationObserver(() => {
-        if (!panelEl) return;
-        const next = panelEl.classList.contains('is-open');
-        if (next === panelOpen) return;
-        panelOpen = next;
-        if (next) enterPage();
-      });
-      if (panelEl) watchPanel.observe(panelEl, { attributes: true, attributeFilter: ['class'] });
+      ctx.onShow(enterPage);
 
       ctx.onDestroy(() => {
         alive = false;
@@ -11752,8 +11819,6 @@
         clearTimeout(apiFlashTimer);
         clearInterval(usageTimer);
         offAuto();
-        watchPane.disconnect();
-        watchPanel.disconnect();
       });
 
       syncApi();
