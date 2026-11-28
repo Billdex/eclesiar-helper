@@ -9158,6 +9158,638 @@
     };
   })();
 
+  /* -------- 9.4a1c 公司管理页产能折金 -------- */
+
+  /**
+   * 在公司管理页（`/factories` 点「管理」打开的弹层、`/business/{id}` 的「员工」区）
+   * 把产量 / 投入折算成「价值多少黄金」：
+   *  1. 「每班次产量」区块 —— 这一班产出值多少金。原料公司放在产量行下面一行；
+   *     成品工厂（下面还有「消耗 …」）收到「+53 食物」右边，腾出位置给成本与净收益；
+   *  2. 「最近 7 天 +1,691」与企业员工行「2 天中的 2 天 · 🌾 +231」的数字后面 ——
+   *     这两个都是**件数**，是近 7 天累计产出（7 天柱状各日之和），不是每班产量，
+   *     差别写在悬浮说明里；
+   *  3. 成品工厂的「消耗 37 谷物」行内末尾补「成本」，再下一行补「净收益 = 产值 − 成本」。
+   *
+   * 口径：产量 / 消耗 × 该商品的**全球最低采购价**（各国市场最低卖单价 × 用黄金换该国货币的
+   * 最优价），与面板「市场」页的「采购」列同一口径。游戏没有「全球最低价」接口，这份数据只能是
+   * goodsSnapshot 已经抓过的那一轮（面板「市场」页 / 「商品市场自动加载比价数据」，10 分钟）。
+   * 没有行情时不编造价格：显示灰色「价值 —」/「成本 —」/「净收益 —」，悬浮说明里告诉玩家
+   * 去哪儿加载；本模块不发请求。
+   *
+   * 规则同市场页 / 工资折金标注（AGENTS.md 硬约束 3 的白名单）：
+   *  - 只追加自己的只读节点（data-eh-factory-value），挂在游戏文本的**兄弟位置**或行内末尾
+   *    （不进 <b> 内部），不改游戏原有节点、文本、按钮与事件；
+   *  - 注入前先查重、写内容前先比对 key，React 重渲染后自动补回；
+   *  - 离开页面 / 关掉「显示金价换算」/ destroy() 时全部移除，观察器与订阅一起断开。
+   *
+   * 数据：产量与产物名读页面文本（产量行「+35 谷物」、产物图标 alt），品质读
+   * `[aria-label="品质 2/5"]`；原料（谷物 / 铁 / 燃料 / 钛）按无品质挂单（#0）算，
+   * 成品（食物 / 武器 / 飞机 / 机票）按公司品质的 Q 档算。
+   */
+  const factoryValue = (() => {
+    const ATTR = 'data-eh-factory-value';
+    /** 产量区块的标题文本。 */
+    const YIELD_LABEL = '每班次产量';
+    const SCAN_DELAY = 150;
+    const WARMUP_GAP = 2000;
+    const WARMUP_TRIES = 10;
+    /** 页面静止时的低频重扫：只重算本地 DOM，不发请求。 */
+    const IDLE_SCAN_MS = 60 * 1000;
+    const NUM_RE = /^\+?\s*([\d][\d.,]*)/;
+    const QUALITY_RE = /品质\s*([1-5])\s*\/\s*5/;
+    /** 配方输入行：「消耗 37 谷物」（数字与名称之间可能没有空格）。 */
+    const INTAKE_RE = /^消耗\s*([\d][\d.,]*)\s*(.*)$/;
+    /** 同一父容器里会有多个自己的节点，用这个属性区分用途，免得互相抢。 */
+    const KIND_ATTR = 'data-eh-fv-kind';
+    const BASE_STYLE =
+      'display:inline-flex;align-items:center;gap:3px;flex:none;white-space:nowrap;pointer-events:none;' +
+      'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",' +
+      '"Microsoft YaHei",sans-serif;font-weight:600;line-height:1.2;letter-spacing:.01em;';
+    const YIELD_STYLE = BASE_STYLE + 'margin-top:2px;font-size:11px;';
+    const ROW_STYLE = BASE_STYLE + 'margin-left:2px;font-size:10.5px;';
+    /** 塞进「+53 食物」行内时用：同一行右侧，不另起一行。 */
+    const INLINE_STYLE = BASE_STYLE + 'margin-left:4px;font-size:11px;';
+
+    /** 原料没有品质档（挂单 key 固定 #0）；成品按公司品质取 Q 档。 */
+    const MATERIAL_APIS = new Set();
+    GOODS_GROUPS.forEach((group) => {
+      if (group.id === 'material') group.items.forEach((item) => MATERIAL_APIS.add(item.api));
+    });
+
+    let running = false;
+    let observer = null;
+    let timer = 0;
+    let idleTimer = 0;
+    let warmTimer = 0;
+    let warmTries = 0;
+    let offMarkets = null;
+    let offRates = null;
+    /** 已在调试日志里报过「没有行情」的商品，避免每轮重扫反复刷屏。 */
+    const missingLogged = new Set();
+
+    /**
+     * 只在公司管理页标注；别的页面出现同样的产量文案也不碰。
+     * 同一套结构出现在两个地址：公司列表 /factories（点「管理」打开的弹层）
+     * 与公司详情 /business/{id}（「员工」区），两处都算「公司管理」。
+     */
+    const routeIsFactory = () => {
+      const path = route.current.split(/[?#]/)[0];
+      return /(^|\/)factories(\/|$)/.test(path) || /(^|\/)business\/\d+(\/|$)/.test(path);
+    };
+
+    /** 「+35」→ 35：容忍前导 +、千分位与空格。 */
+    function parseAmount(text) {
+      const match = NUM_RE.exec(String(text == null ? '' : text).replace(/\s+/g, ' ').trim());
+      if (!match) return 0;
+      const value = Number(match[1].replace(/[,\s]/g, ''));
+      return Number.isFinite(value) ? value : 0;
+    }
+
+    /** 公司品质：游戏给的是 `aria-label="品质 2/5"`，读不到按 0（原料本来就无品质）。 */
+    function readQuality(scope) {
+      if (!scope) return 0;
+      const nodes = scope.querySelectorAll('[aria-label]');
+      for (let i = 0; i < nodes.length; i += 1) {
+        const match = QUALITY_RE.exec(nodes[i].getAttribute('aria-label') || '');
+        if (match) return Number(match[1]);
+      }
+      return 0;
+    }
+
+    /** 产物名：先认产物图标的 alt（「谷物」），再退回产量行里那截中文小字。 */
+    function readProductName(col, line) {
+      const imgs = col.querySelectorAll('img[alt]');
+      for (let i = 0; i < imgs.length; i += 1) {
+        const alt = String(imgs[i].getAttribute('alt') || '').trim();
+        if (GOODS_API_BY_ZH.has(alt)) return alt;
+      }
+      const spans = line.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i += 1) {
+        const text = (spans[i].textContent || '').trim();
+        if (GOODS_API_BY_ZH.has(text)) return text;
+      }
+      return '';
+    }
+
+    /**
+     * 产量区块：「每班次产量」标签所在的列，里面那一行带 <strong> 的就是产量（「+35 谷物」）。
+     * 返回 { line, amount, name, quality }；没有这个区块（列表页 / 别的弹层）返回 null。
+     */
+    function readYield() {
+      const spans = document.body ? document.body.querySelectorAll('span') : [];
+      for (let i = 0; i < spans.length; i += 1) {
+        const label = spans[i];
+        if (label.children.length) continue;
+        if ((label.textContent || '').trim() !== YIELD_LABEL) continue;
+
+        const col = label.parentElement;
+        if (!col) continue;
+
+        for (let j = 0; j < col.children.length; j += 1) {
+          const line = col.children[j];
+          if (line === label || !line.querySelector) continue;
+          const strong = line.querySelector('strong');
+          if (!strong) continue;
+          const amount = parseAmount(strong.textContent);
+          if (!(amount > 0)) continue;
+
+          const name = readProductName(col, line);
+          if (!name) continue;
+          return { line, amount, name, quality: readQuality(label.closest('section')) };
+        }
+      }
+      return null;
+    }
+
+    /**
+     * 产量数字：页面上写成 `<img 产物图标><b>+1,691</b>` 的地方，b 就是件数——目前两处：
+     *  - 员工列表上方的汇总「最近 7 天 +1,691」；
+     *  - 每个员工行的「2 天中的 2 天 · 🌾 +231」。
+     * 认法：b 的文本是数字，且它前面最近的兄弟元素是产物图标（工资、最低薪资那些 b 前面没有图标，
+     * 不会被误认）。产物名优先读图标 alt / title，读不到（那张 img 没有 alt）就用同一家公司的产量区块。
+     */
+    function readAmounts(fallback) {
+      const out = [];
+      if (!document.body) return out;
+      const bolds = document.body.querySelectorAll('b');
+      const seen = new Set();
+      for (let i = 0; i < bolds.length; i += 1) {
+        const mark = bolds[i];
+        const holder = mark.parentElement;
+        if (!holder || seen.has(holder)) continue;
+
+        const amount = parseAmount(mark.textContent);
+        if (!(amount > 0)) continue;
+
+        // 图标在 b 前面（中间可能隔着别的节点），找不到就不是产量
+        let icon = null;
+        for (let node = mark.previousElementSibling; node; node = node.previousElementSibling) {
+          if (node.tagName === 'IMG') {
+            icon = node;
+            break;
+          }
+        }
+        if (!icon) continue;
+
+        seen.add(holder);
+        const alt = String(icon.getAttribute('alt') || icon.getAttribute('title') || '').trim();
+        out.push({
+          mark,
+          amount,
+          name: GOODS_API_BY_ZH.has(alt) ? alt : fallback ? fallback.name : '',
+          quality: fallback ? fallback.quality : 0,
+          label: mark.closest('li') ? '该员工近 7 天累计产量' : '最近 7 天产量'
+        });
+      }
+      return out;
+    }
+
+    /**
+     * 该商品的全球最低采购价：原料查 #0，成品先查公司品质那一档。
+     * 数据只读 goodsFeed（面板「市场」页 / 自动比价抓过才有），这里不发请求。
+     */
+    function bestOf(name, quality) {
+      const api = GOODS_API_BY_ZH.get(name);
+      if (!api) return null;
+      const keys = [];
+      if (!MATERIAL_APIS.has(api) && quality > 0) keys.push(api + '#' + quality);
+      keys.push(api + '#0');
+      for (let i = 0; i < keys.length; i += 1) {
+        const hit = goodsFeed.bestGold(keys[i]);
+        if (hit && hit.gold > 0) {
+          return { key: keys[i], gold: hit.gold, country: hit.country, code: hit.code };
+        }
+      }
+      return null;
+    }
+
+    /**
+     * 徽标挂在游戏文本的**后面**（同一父容器），不进 <b> 内部。
+     * inside=true 时改为塞进该行内部末尾（「+53 食物」右边，同一行）；
+     * 带 truncate 的容器不能塞进去（会被省略号吃掉），那种位置用默认的「插在后面」。
+     */
+    function ensureBadge(kind, after, inside) {
+      if (inside) {
+        for (let i = 0; i < after.children.length; i += 1) {
+          if (after.children[i].getAttribute(KIND_ATTR) === kind) return after.children[i];
+        }
+        const badge = document.createElement('span');
+        badge.setAttribute(ATTR, '');
+        badge.setAttribute(KIND_ATTR, kind);
+        badge.style.cssText = INLINE_STYLE;
+        after.appendChild(badge);
+        return badge;
+      }
+
+      const host = after.parentElement;
+      let badge = after.nextElementSibling;
+      if (badge && badge.getAttribute(KIND_ATTR) !== kind) badge = null;
+      if (!badge && host) {
+        for (let i = 0; i < host.children.length; i += 1) {
+          if (host.children[i].getAttribute(KIND_ATTR) === kind) {
+            badge = host.children[i];
+            break;
+          }
+        }
+      }
+      if (badge) return badge;
+
+      badge = document.createElement('span');
+      badge.setAttribute(ATTR, '');
+      badge.setAttribute(KIND_ATTR, kind);
+      badge.style.cssText = kind === 'yield' ? YIELD_STYLE : ROW_STYLE;
+      after.insertAdjacentElement('afterend', badge);
+      return badge;
+    }
+
+    /** 从一段文本里认商品中文名（内置对照表，名字互不包含）。 */
+    function nameInText(text) {
+      let found = '';
+      GOODS_API_BY_ZH.forEach((api, zh) => {
+        if (!found && String(text).indexOf(zh) >= 0) found = zh;
+      });
+      return found;
+    }
+
+    /**
+     * 配方输入：「消耗 37 谷物」。只有成品工厂才有这一行（原料公司的产量区块里没有）。
+     * 从产量列里找文本以「消耗」开头的最深元素，再退回列的直接子级当锚点——
+     * 这样数字和名称被拆成几个 span 也能认。
+     */
+    function readIntake(yieldInfo) {
+      if (!yieldInfo) return null;
+      const col = yieldInfo.line.parentElement;
+      if (!col) return null;
+
+      const all = col.querySelectorAll('*');
+      for (let i = 0; i < all.length; i += 1) {
+        const el = all[i];
+        if (el.hasAttribute(ATTR)) continue;
+        const text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        const match = INTAKE_RE.exec(text);
+        if (!match) continue;
+
+        // 父级会命中同一段文本，只取最深的那一层
+        let deeper = false;
+        for (let j = 0; j < el.children.length; j += 1) {
+          const childText = String(el.children[j].textContent || '').replace(/\s+/g, ' ').trim();
+          if (INTAKE_RE.test(childText)) {
+            deeper = true;
+            break;
+          }
+        }
+        if (deeper) continue;
+
+        const amount = parseAmount(match[1]);
+        if (!(amount > 0)) continue;
+
+        let name = '';
+        const imgs = el.querySelectorAll('img[alt], img[title]');
+        for (let k = 0; k < imgs.length; k += 1) {
+          const alt = String(imgs[k].getAttribute('alt') || imgs[k].getAttribute('title') || '').trim();
+          if (GOODS_API_BY_ZH.has(alt)) {
+            name = alt;
+            break;
+          }
+        }
+        if (!name) name = nameInText(match[2]);
+        if (!name) continue;
+
+        // node 是这一行在产量列里的直接子级（净收益挂在它后面）；
+        // mark 是行内那段文字，成本徽标插在它后面就能显示成「消耗 37 谷物  成本 0.88 ⬤」。
+        let node = el;
+        while (node.parentElement && node.parentElement !== col) node = node.parentElement;
+        return { node, mark: el, amount, name };
+      }
+      return null;
+    }
+
+    /** 写内容前先比对 key：内容没变就不动 DOM，免得自己触发的 MutationObserver 空转。 */
+    function paintBadge(badge, key, tone, title, fill) {
+      if (badge.getAttribute('data-key') === key) return;
+      badge.setAttribute('data-key', key);
+      badge.style.color =
+        tone === 'muted'
+          ? '#7d8ba0'
+          : tone === 'bad'
+            ? '#e0705f'
+            : tone === 'good'
+              ? '#86c79c'
+              : '#e8b14a';
+      badge.textContent = '';
+      fill(badge);
+      badge.title = title;
+    }
+
+    function noDataTitle(name) {
+      if (!goodsFeed.ready) {
+        return (
+          '还没有全球行情：打开插件面板「市场」页点一次「刷新行情」，' +
+          '或在设置里开启「商品市场自动加载比价数据」'
+        );
+      }
+      return '各国市场当前都没有 ' + name + ' 的挂单，算不出全球最低采购价';
+    }
+
+    /**
+     * 画一处标注，返回 { badge, value }（认不出商品 / 没有行情也留占位，让玩家知道为什么没数）。
+     * word 是前缀词：「价值」（产值）或「成本」（原料消耗）；inside 表示塞进该行右侧。
+     */
+    function paintOne(kind, amount, name, quality, after, label, word, inside) {
+      if (!name || !after) return { badge: null, value: null };
+      const prefix = word || '价值';
+      const best = bestOf(name, quality);
+      const badge = ensureBadge(kind, after, inside);
+
+      if (!best) {
+        // 每种商品只在调试日志里报一次，别每轮重扫都刷屏
+        if (!missingLogged.has(name + '|' + quality)) {
+          missingLogged.add(name + '|' + quality);
+          log('产能折金：没有该商品的全球行情', name + ' Q' + (quality || 0), '行情=' + goodsFeed.ready);
+        }
+        paintBadge(badge, 'none|' + name + '|' + quality, 'muted', noDataTitle(name), (node) => {
+          node.textContent = prefix + ' —';
+        });
+        return { badge, value: null };
+      }
+      missingLogged.delete(name + '|' + quality);
+
+      const value = amount * best.gold;
+      const qtyText = Number.isInteger(amount) ? String(amount) : fxQty(amount);
+      const title =
+        label +
+        ' +' +
+        qtyText +
+        ' ' +
+        name +
+        ' × 全球最低采购价 ' +
+        fxGold(best.gold) +
+        ' 金/件（' +
+        best.country +
+        ' ' +
+        best.code +
+        '）= ' +
+        prefix +
+        ' ' +
+        fxGold(value) +
+        ' 金';
+
+      paintBadge(badge, 'gold|' + amount + '|' + best.key + '|' + best.gold, 'gold', title, (node) => {
+        node.appendChild(document.createTextNode(prefix + ' ' + fxGold(value) + ' '));
+        node.appendChild(buildGoldIcon(kind === 'yield' || inside ? 11 : 10));
+      });
+      return { badge, value };
+    }
+
+    /**
+     * 净收益 = 产值 − 成本，另起一行补在「消耗 …」下面（只有成品工厂才有）。
+     * 两边任意一边没有全球行情就不硬算，显示灰色「净收益 —」。
+     */
+    function paintProfit(yieldValue, costValue, after) {
+      const badge = ensureBadge('profit', after);
+      if (yieldValue == null || costValue == null) {
+        paintBadge(badge, 'none', 'muted', '产值或原料成本还没有全球行情，暂不计算净收益', (node) => {
+          node.textContent = '净收益 —';
+        });
+        return badge;
+      }
+
+      const profit = yieldValue - costValue;
+      const text =
+        profit === 0 ? '0' : (profit < 0 ? '−' : '') + fxGold(Math.abs(profit));
+      const title =
+        '净收益 = 产值 ' +
+        fxGold(yieldValue) +
+        ' 金 − 原料成本 ' +
+        fxGold(costValue) +
+        ' 金 = ' +
+        text +
+        ' 金/班（按当前全球最低采购价估算' +
+        (profit < 0 ? '，这一炉是亏的' : '') +
+        '）';
+
+      paintBadge(badge, 'profit|' + profit.toFixed(6), profit < 0 ? 'bad' : 'good', title, (node) => {
+        node.appendChild(document.createTextNode('净收益 ' + text + ' '));
+        node.appendChild(buildGoldIcon(11));
+      });
+      return badge;
+    }
+
+    /** 一行里除徽标以外的内容占多宽（取最左到最右，含内部间距）。 */
+    function leftWidthOf(row, badge) {
+      let min = 0;
+      let max = 0;
+      let seen = false;
+      for (let i = 0; i < row.children.length; i += 1) {
+        const child = row.children[i];
+        if (child === badge) continue;
+        const rect = child.getBoundingClientRect();
+        if (!rect.width && !rect.height) continue;
+        if (!seen) {
+          min = rect.left;
+          max = rect.right;
+          seen = true;
+        } else {
+          min = Math.min(min, rect.left);
+          max = Math.max(max, rect.right);
+        }
+      }
+      return seen ? Math.max(0, max - min) : 0;
+    }
+
+    /**
+     * 让「+53 食物 价值」与「消耗 37 谷物 成本」沿同一条中缝对齐。
+     * 两行都是游戏自己的 inline-flex、各自整体居中，左列一宽一窄时接缝就会错开。
+     * 不去动游戏的节点与样式，只给右侧徽标补上等量的宽度差（多出来的是透明空位，
+     * 文字仍贴着接缝），这样两行的接缝落在同一条竖线上。
+     */
+    function alignPair(leftRow, leftBadge, rightRow, rightBadge) {
+      if (!leftRow || !leftBadge || !rightRow || !rightBadge) return;
+
+      // 先量内容宽：把上一轮补的宽度清掉，别拿自己量自己
+      leftBadge.style.width = '';
+      rightBadge.style.width = '';
+      const leftContent = leftBadge.getBoundingClientRect().width;
+      const rightContent = rightBadge.getBoundingClientRect().width;
+      if (!(leftContent > 0) || !(rightContent > 0)) return;
+
+      const a = leftWidthOf(leftRow, leftBadge);
+      const b = leftWidthOf(rightRow, rightBadge);
+      if (!(a > 0) || !(b > 0)) return;
+
+      const base = Math.max(leftContent, rightContent);
+      leftBadge.style.width = (base + Math.max(0, a - b)).toFixed(1) + 'px';
+      rightBadge.style.width = (base + Math.max(0, b - a)).toFixed(1) + 'px';
+    }
+
+    function paintAll() {
+      if (!running || !document.body) return;
+      const live = new Set();
+
+      const yieldInfo = readYield();
+      if (yieldInfo) {
+        const intake = readIntake(yieldInfo);
+        // 有配方输入：产值收到「+53 食物」右边（同一行），成本留在「消耗 …」行内，
+        // 净收益另起一行；原料公司没有输入，产值仍单独放下面一行。
+        const value = paintOne(
+          'yield',
+          yieldInfo.amount,
+          yieldInfo.name,
+          yieldInfo.quality,
+          yieldInfo.line,
+          '每班次产量',
+          '价值',
+          Boolean(intake)
+        );
+        if (value.badge) live.add(value.badge);
+
+        if (intake) {
+          const cost = paintOne(
+            'cost',
+            intake.amount,
+            intake.name,
+            0,
+            intake.mark,
+            '每班次消耗',
+            '成本'
+          );
+          if (cost.badge) live.add(cost.badge);
+          // 两行的接缝拉到同一条竖线上（只调我们自己徽标的宽度）
+          alignPair(yieldInfo.line, value.badge, intake.node, cost.badge);
+          // 净收益单独一行，挂在「消耗 …」这一行的后面
+          live.add(paintProfit(value.value, cost.value, intake.node));
+        }
+      }
+
+      const rows = readAmounts(yieldInfo);
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i];
+        const painted = paintOne('row', row.amount, row.name, row.quality, row.mark, row.label);
+        if (painted.badge) live.add(painted.badge);
+      }
+
+      // 行被删、弹层关掉时留下的残留徽标，顺手清掉（只删自己的节点）
+      document.querySelectorAll('[' + ATTR + ']').forEach((node) => {
+        if (!live.has(node)) node.remove();
+      });
+    }
+
+    function schedule() {
+      if (!running || timer) return;
+      timer = setTimeout(() => {
+        timer = 0;
+        paintAll();
+      }, SCAN_DELAY);
+    }
+
+    /**
+     * 进页面先画一遍。产量块先渲染、行情 / 品质后到时会一处都标不上，
+     * 所以每 2 秒本地重扫一次，最多 10 次（约 20 秒）；只扫本地 DOM，不发额外请求。
+     */
+    function warmUp() {
+      if (!running) return;
+      paintAll();
+      clearInterval(warmTimer);
+      warmTimer = setInterval(() => {
+        if (!running || warmTries >= WARMUP_TRIES) {
+          clearInterval(warmTimer);
+          warmTimer = 0;
+          return;
+        }
+        warmTries += 1;
+        paintAll();
+        if (warmTries >= WARMUP_TRIES) {
+          clearInterval(warmTimer);
+          warmTimer = 0;
+        }
+      }, WARMUP_GAP);
+    }
+
+    function start() {
+      if (running || !marketBadge.enabled || !document.body || !routeIsFactory()) return;
+      running = true;
+      warmTries = 0;
+      if (!idleTimer) {
+        idleTimer = setInterval(() => {
+          if (!running || document.visibilityState !== 'visible') return;
+          schedule();
+        }, IDLE_SCAN_MS);
+      }
+      // 面板「市场」页抓到新行情 / 汇率更新后，这里立刻重算；都只是本地重绘
+      if (!offMarkets) {
+        offMarkets = goodsFeed.subscribe(() => {
+          if (running) schedule();
+        });
+      }
+      if (!offRates) {
+        offRates = apiCache.watch('/market/coin/get', () => {
+          if (running) schedule();
+        });
+      }
+      warmUp();
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(() => {
+          if (running) schedule();
+        });
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      }
+    }
+
+    function stop() {
+      running = false;
+      if (offMarkets) {
+        offMarkets();
+        offMarkets = null;
+      }
+      if (offRates) {
+        offRates();
+        offRates = null;
+      }
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      clearTimeout(timer);
+      clearInterval(idleTimer);
+      clearInterval(warmTimer);
+      timer = 0;
+      idleTimer = 0;
+      warmTimer = 0;
+      warmTries = 0;
+      // 只删自己加的徽标，游戏原有节点一个不动
+      document.querySelectorAll('[' + ATTR + ']').forEach((node) => node.remove());
+    }
+
+    /** 开关和路由都走这里：不在公司管理页就不挂观察器，避免误标别的页面。 */
+    function sync() {
+      if (!marketBadge.enabled || !booted || destroyed) {
+        stop();
+        return;
+      }
+      if (routeIsFactory()) {
+        start();
+        // 已经挂着观察器时也要重扫一次：SPA 换页 / 换一家公司可能只改文本不新增节点
+        schedule();
+      } else {
+        stop();
+      }
+    }
+
+    apiClient.onAuth(() => {
+      if (running) schedule();
+    });
+    route.subscribe(sync);
+    on(document, 'visibilitychange', () => {
+      if (running && document.visibilityState === 'visible') schedule();
+    });
+
+    return {
+      start,
+      stop,
+      sync
+    };
+  })();
+
   /* -------- 9.4a2 市场页地区快捷跳转 -------- */
 
   /**
@@ -12393,6 +13025,7 @@
         // 工作页 / 公司管理页折金跟随同一个开关
         workGold.sync();
         wageGold.sync();
+        factoryValue.sync();
         ctx.log('金价换算', badgeToggle.checked ? '开' : '关');
       });
 
@@ -12918,6 +13551,7 @@
       regionJump.sync();
       workGold.sync();
       wageGold.sync();
+      factoryValue.sync();
       // 整页跳进来时（SPA 没接住的那一档）地址里还带着商品 / 品质意图，补一次消费
       marketJump.start();
       // 「商品市场自动加载比价数据」开启时，启动就预抓一次行情（延迟几秒，先让游戏首屏跑完）
@@ -12948,6 +13582,8 @@
     marketBadge.stop();
     regionJump.stop();
     workGold.stop();
+    wageGold.stop();
+    factoryValue.stop();
     marketJump.destroy();
     route.destroy();
     fxFeed.cancel();
