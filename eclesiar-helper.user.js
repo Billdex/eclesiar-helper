@@ -11151,6 +11151,8 @@
       const holders = new Map();
       /** 子面板各自的「显示」回调：切到这个子标签时触发。 */
       const subShows = new Map();
+      /** 当前显示的子面板 id：顶层「面板重新打开」时把显示通知转发给它。 */
+      let activePane = '';
 
       /**
        * 子面板拿到的 ctx：storage 再按子面板 id 分一层，别的子面板不会和它抢同一个键；
@@ -11180,6 +11182,7 @@
       const activate = (id) => {
         const target = items.find((item) => item.id === id) || items[0];
         ctx.storage.set('pane', target.id);
+        activePane = target.id;
 
         buttons.forEach((btn, key) => {
           const active = key === target.id;
@@ -11253,6 +11256,25 @@
         const next = list[(index + step + list.length) % list.length];
         next.focus();
         activate(next.dataset.pane);
+      });
+
+      // 面板重新打开时顶层会派发 onShow，但子面板不在 activate 路径上，收不到自己的通知；
+      // 这里转发给当前子面板，让税费 / 工作的账号补读在「关掉再打开」时也能发生。
+      // 首次激活由下面 activate() 自己读一轮，跳过随之而来的那次通知，避免重复请求。
+      let firstShow = true;
+      ctx.onShow(() => {
+        if (firstShow) {
+          firstShow = false;
+          return;
+        }
+        const shows = subShows.get(activePane) || [];
+        shows.forEach((fn) => {
+          try {
+            fn();
+          } catch (err) {
+            warn('子面板「' + activePane + '」显示回调异常', err);
+          }
+        });
       });
 
       const saved = ctx.storage.get('pane', null);
