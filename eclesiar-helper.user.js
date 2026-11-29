@@ -2,7 +2,7 @@
 // @name         Eclesiar 助手
 // @name:en      Eclesiar Helper
 // @namespace    https://github.com/Billdex/eclesiar-helper
-// @version      0.2.9
+// @version      0.2.10
 // @description  Eclesiar 经济 / 政治计算辅助插件：悬浮球面板 + 全球汇率总览 + 各国市场商品金价比价与销售税后收益估算 + 各国地区工业数据与税负 / 最低工资总览 + 各国招工信息按税后薪资金价排序，商品市场列表与上架表单直接标注折算金价，并可一键跳转游戏对应页面。
 // @description:en Eclesiar helper: floating panel + exchange rates + cross-market goods pricing and after-tax sale revenue in gold + sortable overviews of every region's industry data and every country's taxes and minimum wage + job listings ranked by after-tax pay in gold, plus one-click jumps to the matching game pages.
 // @author       billdex
@@ -43,7 +43,7 @@
    * 1. 常量与工具
    * ========================================================================= */
 
-  const VERSION = '0.2.9';
+  const VERSION = '0.2.10';
   const REPO_URL = 'https://github.com/Billdex/eclesiar-helper';
   /** 主源：jsDelivr 官方。自动更新与「安装更新」都以它为准，不接受任何第三方密钥。 */
   const CDN_RAW = 'https://cdn.jsdelivr.net/gh/Billdex/eclesiar-helper@main/';
@@ -6174,6 +6174,7 @@
 
   /**
    * 商品目录：第一行是四种成品（Q1–Q5 各自独立挂单），第二行是四种原材料（无品质）。
+   * 两行按生产配方上下对齐（飞机 ← 钛、机票 ← 燃料），选商品时一眼能对上原料。
    * icon 是接口没给商品图时的兜底，真实图片见 GOODS_AVATARS。
    */
   const GOODS_GROUPS = [
@@ -6191,8 +6192,8 @@
       items: [
         { api: 'Grain', zh: '谷物', icon: '🌾' },
         { api: 'Iron', zh: '铁', icon: '⛏️' },
-        { api: 'Fuel', zh: '燃料', icon: '🛢️' },
-        { api: 'Titanium', zh: '钛', icon: '💠' }
+        { api: 'Titanium', zh: '钛', icon: '💠' },
+        { api: 'Fuel', zh: '燃料', icon: '🛢️' }
       ]
     }
   ];
