@@ -595,7 +595,61 @@
   }
 
   /* 需要用颜色提醒的取值（比如还没配置专用密钥时的「登录凭据」） */
-  .eh-kv > b.is-warn { color: #e39a9a; }
+  .eh-kv > b.is-warn,
+  .eh-kv-val > b.is-warn { color: #e39a9a; }
+
+  /* 取值格里再放控件（「当前鉴权」右边的生成按钮、用量进度条） */
+  .eh-kv > .eh-kv-val {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    /* .eh-kv 按基线对齐，进度条没有基线，整格改成垂直居中 */
+    align-self: center;
+    gap: 4px 10px;
+    color: #e7dfcd;
+    white-space: normal;
+    min-width: 0;
+  }
+
+  .eh-kv-val > b {
+    font-weight: 500;
+    overflow-wrap: anywhere;
+  }
+
+  /* 取值格右侧的按钮组：紧跟文字，只留一点空隙；空间不够时整组换行 */
+  .eh-kv-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* 今日用量：进度条在左、数字在右 */
+  .eh-usage__track {
+    position: relative;
+    flex: 1 1 60px;
+    min-width: 44px;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, .08);
+    overflow: hidden;
+  }
+
+  .eh-usage__fill {
+    display: block;
+    width: 0;
+    height: 100%;
+    border-radius: inherit;
+    background: rgba(201, 165, 74, .85);
+    transition: width .25s ease;
+  }
+
+  .eh-usage__fill[data-tone="warn"] { background: rgba(217, 163, 94, .9); }
+
+  .eh-usage__text {
+    flex: none;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
 
   /* 版本号 + 检查更新按钮同一行 */
   .eh-ver {
@@ -696,22 +750,6 @@
     border-color: rgba(201, 165, 74, .45);
   }
 
-  .eh-linkline { margin: 12px 0 0; }
-
-  .eh-textlink {
-    color: #e6cd93;
-    font-size: 12px;
-    text-decoration: underline;
-    text-decoration-color: rgba(201, 165, 74, .45);
-    text-underline-offset: 3px;
-    transition: color .15s, text-decoration-color .15s;
-  }
-
-  .eh-textlink:hover {
-    color: #f4e2b4;
-    text-decoration-color: rgba(232, 205, 143, .9);
-  }
-
   .eh-row {
     display: flex;
     flex-wrap: wrap;
@@ -750,6 +788,14 @@
     border-color: rgba(255, 255, 255, .22);
     background: rgba(255, 255, 255, .05);
     color: var(--eh-ivory);
+  }
+
+  /* 行内胶囊按钮：比常规按钮小一档。放在 .eh-btn 之后，否则 padding / 字号会被它顶掉 */
+  .eh-btn.eh-btn--mini {
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    line-height: 1.6;
   }
 
   /* 更新按钮是 <a>，样式与 eh-btn 对齐 */
@@ -3761,10 +3807,10 @@
       get active() {
         return Boolean(value);
       },
-      /** 形如 eclesiar_prod_848a…60c4，仅用于界面展示。 */
+      /** 形如 eclesiar_prod_******60c4，仅用于界面展示：中段用星号，比省略号更像被遮住的密钥。 */
       get masked() {
         if (!value) return '';
-        return value.length <= 20 ? value : value.slice(0, 14) + '…' + value.slice(-4);
+        return value.length <= 20 ? value : value.slice(0, 14) + '******' + value.slice(-4);
       },
       /** 判断一段凭据是不是 API 密钥（用于区分游戏自己的登录 JWT）。 */
       looksLike(raw) {
@@ -12881,6 +12927,32 @@
           </p>
         </div>
         <div class="eh-section">
+          <div class="eh-h3">API 访问</div>
+          <div class="eh-kv">
+            <span>当前鉴权</span>
+            <span class="eh-kv-val">
+              <b data-role="api-mode">…</b>
+              <span class="eh-kv-actions">
+                <button class="eh-btn eh-btn--mini" type="button" data-role="api-generate">生成专用密钥</button>
+                <button class="eh-btn eh-btn--mini eh-btn--ghost" type="button" data-role="api-clear" hidden>移除密钥</button>
+              </span>
+            </span>
+            <span data-role="api-key-label" hidden>专用密钥</span><b class="eh-mono" data-role="api-key" hidden>—</b>
+            <span data-role="api-usage-label" hidden>今日用量</span>
+            <span class="eh-kv-val" data-role="api-usage-cell" hidden>
+              <span class="eh-usage__track"><i class="eh-usage__fill" data-role="api-usage-fill"></i></span>
+              <b class="eh-usage__text" data-role="api-usage">—</b>
+            </span>
+          </div>
+          <p class="eh-note" data-role="api-usage-note" hidden></p>
+          <p class="eh-note" data-role="api-note" hidden></p>
+          <div class="eh-row" data-role="api-manual">
+            <input class="eh-input" type="password" data-role="api-input" placeholder="或粘贴已有密钥（eclesiar_…）" autocomplete="off" spellcheck="false" />
+            <button class="eh-btn eh-btn--ghost" type="button" data-role="api-save">保存密钥</button>
+          </div>
+          <p class="eh-flash" data-role="api-flash" hidden></p>
+        </div>
+        <div class="eh-section">
           <div class="eh-h3">功能开关</div>
           <label class="eh-gd-switch">
             <input type="checkbox" data-role="badge">
@@ -12901,28 +12973,6 @@
           </div>
         </div>
         <div class="eh-section">
-          <div class="eh-h3">API 访问</div>
-          <div class="eh-kv">
-            <span>当前鉴权</span><b data-role="api-mode">…</b>
-            <span data-role="api-key-label" hidden>专用密钥</span><b class="eh-mono" data-role="api-key" hidden>—</b>
-            <span data-role="api-usage-label" hidden>今日用量</span><b data-role="api-usage" hidden>—</b>
-          </div>
-          <p class="eh-note" data-role="api-usage-note" hidden></p>
-          <p class="eh-note" data-role="api-note" hidden></p>
-          <div class="eh-row">
-            <button class="eh-btn" type="button" data-role="api-generate">生成 API 专用密钥</button>
-            <button class="eh-btn eh-btn--ghost" type="button" data-role="api-clear" hidden>移除密钥</button>
-          </div>
-          <div class="eh-row" data-role="api-manual">
-            <input class="eh-input" type="password" data-role="api-input" placeholder="或粘贴已有密钥（eclesiar_…）" autocomplete="off" spellcheck="false" />
-            <button class="eh-btn eh-btn--ghost" type="button" data-role="api-save">保存密钥</button>
-          </div>
-          <p class="eh-linkline">
-            <a class="eh-textlink" href="${API_DOC_URL}" target="_blank" rel="noopener noreferrer">接口文档 / 管理密钥</a>
-          </p>
-          <p class="eh-flash" data-role="api-flash" hidden></p>
-        </div>
-        <div class="eh-section">
           <div class="eh-h3">操作</div>
           <div class="eh-kv">
             <span>Alt + E</span><b>打开 / 收起面板</b>
@@ -12934,7 +12984,8 @@
         <div class="eh-section">
           <div class="eh-h3">链接</div>
           <p class="eh-links">
-            <a href="https://wiki.eclesiar.com/" target="_blank" rel="noopener noreferrer">官方 Wiki</a>
+            <a href="https://wiki.eclesiar.com/" target="_blank" rel="noopener noreferrer">游戏 Wiki</a>
+            <a href="${API_DOC_URL}" target="_blank" rel="noopener noreferrer">API 文档</a>
             <a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
             <a href="${REPO_URL}/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
           </p>
@@ -12968,6 +13019,8 @@
       const apiSaveBtn = pane.querySelector('[data-role="api-save"]');
       const apiFlash = pane.querySelector('[data-role="api-flash"]');
       const apiUsageLabelEl = pane.querySelector('[data-role="api-usage-label"]');
+      const apiUsageCellEl = pane.querySelector('[data-role="api-usage-cell"]');
+      const apiUsageFillEl = pane.querySelector('[data-role="api-usage-fill"]');
       const apiUsageEl = pane.querySelector('[data-role="api-usage"]');
       const apiUsageNoteEl = pane.querySelector('[data-role="api-usage-note"]');
 
@@ -12976,6 +13029,7 @@
       let generating = false;
       let apiFlashTimer = 0;
       let usageLoading = false;
+      let usageRatio = 0;
       let usageText = '';
       let usageDate = '';
       let usageReady = false;
@@ -13109,18 +13163,23 @@
         // 已有可用密钥时不再需要手动粘贴框；密钥失效时保留，方便直接换一个
         apiManualEl.hidden = healthy;
 
-        // 用量只在专用密钥可用时展示
+        // 用量只在专用密钥可用时展示：左边进度条，右边「已用 / 上限」
         const showUsage = usingApi && !expired;
         const usageHint = usageCountdown();
         apiUsageLabelEl.hidden = !showUsage;
-        apiUsageEl.hidden = !showUsage;
+        apiUsageCellEl.hidden = !showUsage;
         apiUsageNoteEl.hidden = !showUsage || !usageHint;
         if (showUsage) {
           apiUsageEl.textContent = usageLoading ? '读取中…' : usageText || '—';
+          const ratio = Math.min(1, Math.max(0, usageRatio));
+          apiUsageFillEl.style.width = Math.round(ratio * 100) + '%';
+          if (ratio >= 0.9) apiUsageFillEl.dataset.tone = 'warn';
+          else delete apiUsageFillEl.dataset.tone;
           apiUsageNoteEl.textContent = usageHint;
         }
 
-        apiGenBtn.textContent = generating ? '生成中…' : usingApi ? '重新生成密钥' : '生成专用密钥';
+        // 行内小按钮，文案保持短：已有密钥时只写「重新生成」
+        apiGenBtn.textContent = generating ? '生成中…' : usingApi ? '重新生成' : '生成专用密钥';
         apiGenBtn.disabled = generating;
         apiSaveBtn.disabled = generating;
       };
@@ -13137,6 +13196,7 @@
       const resetUsage = () => {
         usageText = '';
         usageDate = '';
+        usageRatio = 0;
         usageReady = false;
         usageError = '';
       };
@@ -13162,13 +13222,10 @@
           if (!alive) return;
           const used = Number(usage && usage.used);
           const limit = Number(usage && usage.limit);
-          const remaining = Number(usage && usage.remaining);
           if (!Number.isFinite(used) || !Number.isFinite(limit)) throw new Error('BAD_USAGE');
-          usageText =
-            countLabel(used) +
-            ' / ' +
-            countLabel(limit) +
-            (Number.isFinite(remaining) ? '（剩余 ' + countLabel(remaining) + '）' : '');
+          // 进度条按已用 / 上限走，文字只留这两个数，不再罗列剩余额度
+          usageText = countLabel(used) + ' / ' + countLabel(limit);
+          usageRatio = limit > 0 ? used / limit : 0;
           usageDate = usage && usage.date ? String(usage.date) : '';
           usageReady = true;
           usageError = '';
@@ -13177,6 +13234,7 @@
           if (err && err.name === 'AbortError') return;
           usageReady = false;
           usageDate = '';
+          usageRatio = 0;
           if (err && err.code === 'NO_TOKEN') {
             usageText = '—';
             usageError = '需要游戏登录凭据，刷新页面后重试';
@@ -13222,7 +13280,9 @@
           await apiClient.generateKey();
           if (!alive) return;
           apiInputEl.value = '';
-          sayApi('已保存密钥 ' + apiKey.masked);
+          // 生成成功不再弹「已保存」提示：密钥与鉴权状态已经显示在上面的 kv 里
+          clearTimeout(apiFlashTimer);
+          apiFlash.hidden = true;
           resetUsage();
           loadUsage();
         } catch (err) {
@@ -13261,7 +13321,9 @@
         resetUsage();
         syncApi();
         ctx.ui.reposition();
-        sayApi('已移除密钥，改回使用登录凭据。', 'warn');
+        // 移除后界面立刻回到「登录凭据（临时）」，不再弹提示
+        clearTimeout(apiFlashTimer);
+        apiFlash.hidden = true;
       };
 
       on(apiGenBtn, 'click', generateApiKey);
