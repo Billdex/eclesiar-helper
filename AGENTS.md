@@ -125,6 +125,7 @@
 7. **扩展只走功能注册表**：新模块用 `features.register()`（工商子面板用 `registerBusinessPane()`），不要改面板外壳或硬编码标签页。
 
 8. **版本号四处同步**：`eclesiar-helper.user.js` 的 `@version`、同文件 `const VERSION`、`eclesiar-helper.meta.js` 的 `@version`、`README.md` 的「当前版本」。四处只在**要发版的版本分支**上一起递增，且分支内始终保持一致；不含插件本体内容的改动（文档、脚本、纯注释）不动版本号。版本号由玩家确认后才递增。
+   **版本分支内的提交与合并不再递增版本号**：从 `main` 迁出并确定版本号（如 `v0.2.10`）之后，该分支上的所有提交、以及合并回 `main` / 合并别的分支进来，都沿用这个版本号，只在下一个版本从 `main` 重新迁出时才向上递增一次。
    README 的版本行必须保持 `当前版本 **vX.Y.Z**` 这一格式，`scripts/release.sh` 按它校验。
 
 9. **更新源固定**：`@updateURL` / `@downloadURL` / 设置页「安装更新」都走 jsDelivr `CDN_RAW`；备源顺序固定为 JSDMirror `MIRROR_RAW` → JSDMirror 备用域名 `MIRROR_CN_RAW` → `REPO_RAW`。设置页对 `UPDATE_META_URLS` **并行**请求并取最高 `@version`（`eh_t` 时间戳只绕得开边缘节点缓存，中间层对分支的解析缓存仍会滞后到小时级，所以单个源落后不会漏更新）。油猴只支持一个 `@updateURL`，自动更新通道只能是 jsDelivr；镜像不主动刷新，等它随自身缓存过期追上。改名或迁移仓库时，`REPO_URL` / `CDN_RAW` / `MIRROR_RAW` / `MIRROR_CN_RAW` / `REPO_RAW` / `UPDATE_META_URLS` / `UPDATE_INSTALL_URL` / `UPDATE_INSTALL_MIRROR` / `UPDATE_INSTALL_FALLBACK` 与 README 里的安装链接必须一起改。
