@@ -26,7 +26,8 @@
 | `workGold` | 游戏工作页 | 「税后工资 · 每班」下追加「≈ 金额 + 金图标」只读小字；开关跟随「显示金价换算」 |
 | `wageGold` | 游戏公司管理页（`/factories` 的「管理」弹层、`/business/{id}` 的「员工」与「招聘信息」区） | 「工资总额每天最多 X CNY」右侧、每行原始薪资与「实得」之间、招聘「你支付」步进器下方追加「≈ 金额 + 金图标」只读小字；口径是「用黄金买这笔法币」；开关跟随「显示金价换算」 |
 | `factoryValue` | 游戏公司管理页（同上弹层与详情页） | 「每班次产量 +35 谷物」下方、员工列表上方的「最近 7 天 +1,691」右侧、员工行产量数字右侧追加「价值 XXXX + 金图标」只读小字；口径是「产量 × 该商品全球最低采购价」；开关跟随「显示金价换算」 |
-| `storageValue` | 游戏仓库弹层（`/storage`、`/storage/country/{id}`、`/storage/holding/{id}`） | 每个分类分组标题的「N 堆 · M」右侧追加「价值 XXXX + 金图标」，容量图例下一行追加「仓库商品总价值 ≈ XXXX + 金图标」；库存走接口、单价走行情，口径是「件数 × 该商品全球最低采购价」；开关跟随「显示金价换算」 |
+| `storageValue` | 游戏仓库弹层（`/storage`、`/storage/country/{id}`、`/storage/holding/{id}`） | 每个分类分组标题的「N 堆 · M」右侧追加「价值 XXXX + 金图标」；容量图例下一行的总计行有三项：「总资产」（商品 + 持有货币，未加载的项按 0 计）、「仓库商品总价值」、「持有货币总价值」；商品库存走接口、单价走行情（件数 × 全球最低采购价），货币走钱包余额 × 换汇买单；开关跟随「显示金价换算」 |
+| `bankValue` | 游戏银行页（`/bank`，`.bank-modal-body` 在场即挂载） | 「货币清单」标题右侧追加「总价值 ≈ XXXX + 金图标」，每张货币卡片金额右侧追加「≈ XXXX + 金图标」；余额走 `getuser` 的 `wallet`、汇率走 `coinBook` 的买单，口径是「金额 × 卖法币换金的最优买单」，金币按面值 1:1；开关跟随「显示金价换算」 |
 | `regionJump` | 游戏商品市场页 | 「你当前不在该国家」横幅下追加该国地区按钮 |
 | `marketJump` | 跳转落地后 | 消费 `sessionStorage` 意图，点一次游戏自己的分类 / 品质筛选 |
 | `goodsAuto` | 设置页「功能开关」 | 默认关闭；开启后启动预抓行情，供市场页不打开面板也能比价 |
@@ -42,7 +43,7 @@
 | `fxFeed` | 国家清单、税率与工资法；「汇率」面板的展示快照（`quotes` 只是 coinBook 的渲染视图） | 国家清单与税率页面级（`apiCache`），失败冷却 60 秒 | 汇率、商品销售、税费、`marketBadge` / `wageGold`（国家清单） |
 | `goodsSnapshot` → `goodsFeed` | 各国市场行情，抓完 `publish` 给 `goodsFeed`；单国 `/market/get` 的解析结果存在 `apiCache` | 10 分钟（`GOODS_CACHE_MS` / `API_TTL.goods`），空市场也记 | 市场页、`goodsAuto`、`marketBadge`、`factoryValue` |
 | `regionFeed` | 国家 → 地区清单（底层 `apiCache`，`ensure` / `refresh` 两个入口） | 10 分钟 | 市场页领土检查、`regionJump`、工业、税费 |
-| `playerFeed` | 账号 id、国籍 id、所在国 id（只这三个字段） | 10 秒，失败冷却 60 秒（`apiCache`） | 汇率置顶、商品销售、税费高亮、`marketBadge`、工作技能过滤取 id |
+| `playerFeed` | 账号 id、国籍 id、所在国 id，以及钱包余额（`wallet`：货币 id → 金额，只留持有中的项） | 10 秒，失败冷却 60 秒（`apiCache`） | 汇率置顶、商品销售、税费高亮、`marketBadge`、工作技能过滤取 id、`bankValue`、`storageValue`（总计行的货币部分） |
 | `profileFeed` | `GET /user/profile/{account_id}` 的 `economic_level`（公开资料，只取这一个字段） | 10 秒，失败冷却 60 秒（`apiCache`，key 含 id） | 工商「工作」技能过滤 |
 | 仓库库存 | 个人 `GET /account/inventory`、国库 `GET /country/{id}/inventory`、集团 `GET /holding/{id}/inventory`；只取各项的 `name` / `quality` / `amount`（分类键 `food` / `weapons` / `tickets` / `raw` / `consumables`） | 60 秒（`API_TTL.inventory`），失败冷却 60 秒；只存内存 | `storageValue` |
 | 工作（页级缓存） | 遍历全部国家的 `GET /market/jobs/get?country_id=…&page=…` 岗位；缓存 key = 国家 + 页，门槛只决定读到第几页 | `apiCache` 2 分钟（空页也记），`destroy()` 后失效；不落盘 | 工商「工作」子面板 |
@@ -73,10 +74,17 @@
 - **配方输入成本与净收益**：成品工厂的产量列里还有一行「消耗 37 谷物」（原料公司没有这一行）。这行的物料数量与名称从文本认（`^消耗\s*数量\s*物料`，图标 img 没有 alt），**成本 = 消耗件数 × 该原料的全球最低采购价**（同一套 `goodsFeed.bestGold()` 口径），标注为「成本 XXXX [金图标]」放在这一行**行内末尾**（`消耗 37 谷物  成本 0.879 ⬤`）；再在它下面另起一行「净收益 XXXX [金图标]」= 产值 − 成本（正数绿 `#86c79c`、负数红 `#e0705f` 并带 `−`，两边任一方没有行情就显示灰色「净收益 —」）。这里**不画分隔线**：产值收到上一行右侧后，输出 / 输入在视觉上已经分开。
 - **仓库物品价值**：仓库弹层（`.storage-body`）里两处标注。**数量走接口**（个人 / 国库 / 集团三选一，见 §2.2「仓库库存」），**单价走行情**（`goodsFeed.bestGold()`，与面板「市场」页「采购」列同口径），因此筛选、搜索、切换分类都不会改变价值。
   - 分类徽标：「食物 / 武器 / 机票 / 原料」四类，插在分组标题行「`N 堆 · M`」的后面、横线前面（同一行，横线继续撑满右侧）；接口里 `weapons` 含 `Aircraft`，与页面把飞机归在「武器」下一致。**只标这四类**（`TYPE_BY_TITLE`，没有「其他」「ETC」）——消耗品、任务道具不是市场商品，标出来只有「价值 —」。
-  - 总计行：`仓库商品总价值 ≈ XXXX ⬤` 插在 `.storage-hero` 里容量块（「仓库容量」+ 进度条 + 图例）的后面、分类筛选栏上面；数值是四类之和。
+  - 总计行：插在 `.storage-hero` 里容量块（「仓库容量」+ 进度条 + 图例）的后面、分类筛选栏上面，一行三项、窄屏换行：最左 `总资产 ≈ XXXX ⬤` = 仓库商品 + 持有货币；中间 `仓库商品总价值 ≈ XXXX ⬤`（四类之和）；右边 `持有货币总价值 ≈ XXXX ⬤`（`bankValue.walletSummary()`，钱包余额 × 卖币换金的最优买单，金币按面值）。**任一项还没加载完就按 0 计入总资产**，数值后带 `*`，悬浮说明点名「按 0 计入 / 未计入」。总计里的 0 是有效值，显示 `0` 而不是 `—`（`goldText`）。
   - 成品的品质按接口的 `quality` 查挂单价，查不到该档只退回 `#0`（原料档），**不借用别的品质**；因此可能有一部分件数没算进总价，此时数值后带 `*`、悬浮说明逐条/逐类点名（「另一 83 件没有同品质的全球挂单」「不在比价范围 11 件」）。
   - 徽标与总计行里，「价值 / 仓库商品总价值」用浅灰 `#93a1b5`、数字用金色 `#e8b14a`，两段各是一个 `span`；没有数据时整块转灰 `#8a97a8`（「价值 —」「总价值 —」，悬浮说明区分「正在读取」「读取失败」「没有行情」「仓库是空的」）。
   - 请求时机：只在弹层出现 / 切换仓库（URL 变化）/ 凭据晚到时读一次，60 秒内复用缓存；页面静止的 60 秒重扫只重算本地 DOM、**不发请求**；失败冷却 60 秒。仓库是弹层、可用快捷键在任何页面打开，所以不按路由判断，靠 `.storage-body` 是否在场决定画不画，关闭即整块移除。
+- **银行钱包折金**：银行页（`.bank-modal-body` 在场）里两处标注。**金额走接口**（`playerFeed.wallet`，`getuser` 的 `wallet` 字段：货币 id → 金额，只留持有中的项），**汇率走行情**（`coinBook` 的 `BUY` 方向 = 卖法币换黄金的最优买单，与商品销售、税费折金同口径）。
+  - 标题旁：`总价值 ≈ XXXX ⬤` 追加在「货币清单」的标题 div（`span.truncate` 之后）；「总价值」浅灰 `#93a1b5`、数值金色 `#e8b14a`，没数时整块转灰 `#8a97a8`（`总价值 —`）。标题行自带 uppercase + `tracking-[0.16em]`，徽标必须显式覆盖 `text-transform:none` 与 `letter-spacing:0`。
+  - 卡片：`≈ XXXX ⬤` 追加在金额胶囊 span 之后（同一 flex 行）；金额胶囊是行内最后一个纯数字 span，它前面的两个叶子 span 是名称与代码（金币卡的代码列写「金币」）。缺买单显示灰色 `—`；还没拉到（含失败冷却）这一轮不画。
+  - 金币卡（代码列是「金币」/`Gold`）按面值 1:1 计入总值，不查行情、不插徽标。
+  - 配对：钱包项先按货币 id 对卡片（id 来自 `wallet` 的 key），对不上再按金额相等兜底；一个钱包项只配一张卡。货币 id → 代码的映射只用于「卡片代码反查 id」，来自 `fxFeed.ensureCountries()`。
+  - 总值里有未折算项时数值后带 `*`，悬浮说明逐条点名（没有汇买单 / 买单还没拉到 / 未识别货币），并列出每个币种的「金额 × 单价 = 金」。
+  - 请求时机：只在弹层出现 / 凭据晚到时读一次钱包（10 秒缓存），换汇挂单按 `API_TTL.coin`（10 分钟）过期才补，按币种节流 60 秒、失败退避 5 分钟；页面静止的 60 秒重扫只重算本地 DOM。银行是弹层，不按路由判断，靠 `.bank-modal-body` 是否在场决定画不画，关闭即整块移除。仓库弹层的「持有货币总价值 / 总资产」复用 `walletSummary()`，同一份钱包、同一套缓存，不额外发请求。
 - **产量行与消耗行的中缝**：这两行都是游戏自己的 inline-flex、各自整体居中，左列（「+53 食物」/「🌾 消耗 37 谷物」）宽度不同就会让「价值 / 成本」的接缝错开。做法是**只调我们徽标的宽度**（`alignPair`）：先量两行左列宽 a、b 与两个徽标的内容宽，取共同基准宽度，谁左侧窄就给它的徽标补上 `|a − b|` 的透明宽度，使两行的接缝落在同一条竖线上（内容仍贴接缝，`justify-content` 不变）。**不要为此给游戏的这两行或其子元素写 inline style**。
 - **折金展示顺序**：凡折算成黄金的展示统一「数值在前、金图标在后」（页面徽标、面板列表、悬浮说明一致），间距由 `.eh-gold-ico` 的左边距提供；唯一例外是「最低税后工资 ≥」输入框的前缀图标，它属于控件装饰而不是数值。页面徽标里的说明词（目前只有仓库的「价值」）与数值分两段、用不同颜色（词浅灰 `#93a1b5`、数值金色 `#e8b14a`），不要整块同色。
 
@@ -86,7 +94,7 @@
 
 2. **插件自己的 UI 一律在 Shadow DOM 内**：新增界面挂在 `dom.shadow` 内，样式写进 `STYLES`（类名 `eh-` 前缀），几何位置可用 inline style；页面级注入只走第 3 条的白名单。
 
-3. **页面级注入仅限白名单**（目前只有 `marketBadge`、`regionJump`、`workGold`、`wageGold`、`factoryValue` 与 `storageValue`），且必须同时满足：
+3. **页面级注入仅限白名单**（目前只有 `marketBadge`、`regionJump`、`workGold`、`wageGold`、`factoryValue`、`storageValue` 与 `bankValue`），且必须同时满足：
    - 只在对应页面 / 提示存在时挂载，离开页面立即整块移除；
    - 只追加插件自己的只读节点，不改游戏原有节点、文本、按钮与事件，不接管点击；
    - 样式内联或在该节点的 Shadow DOM 内，不注入全局 CSS；
@@ -98,7 +106,7 @@
 
 5. **数据与隐私**：不读取 Cookie 值，不上报任何数据，日志不打印玩家数据。允许读取的范围只有：
    - 登录 JWT：只从游戏发往 `api.eclesiar.com` 的请求头里捕获，仅存内存，不落盘、不打印、不上报；
-   - 账号字段：只读账号 id（`getuser` 的 `id`，仅用于拼公开资料地址）、国籍 id（`nationality.id` / `nationality_id`）与当前所在国 id（`region.country.id`），统一走 `playerFeed`（10 秒缓存）；经济技能单独走 `GET /user/profile/{account_id}` 的 `economic_level`（`profileFeed`，10 秒缓存），只存内存、不展示原值、不落盘、不打日志；
+   - 账号字段：只读账号 id（`getuser` 的 `id`，仅用于拼公开资料地址）、国籍 id（`nationality.id` / `nationality_id`）、当前所在国 id（`region.country.id`）与钱包余额（`wallet`：货币 id → 金额，只留持有中的项，仅用于 `bankValue` 折金），统一走 `playerFeed`（10 秒缓存）；经济技能单独走 `GET /user/profile/{account_id}` 的 `economic_level`（`profileFeed`，10 秒缓存），只存内存、不展示原值、不落盘、不打日志（钱包金额与页面显示同源，只在悬浮说明里按币种列示）；
    - 仓库库存：`GET /account/inventory`、`GET /country/{id}/inventory`、`GET /holding/{id}/inventory`，只取每项的 `name` / `quality` / `amount` 用于本页折金；只存内存（`apiCache` 60 秒），不落盘、不展示明细、不打日志（调试日志只报商品名与品质，不报数量与玩家信息）；
    - 账号接口固定 `POST /account/getuser`（当前登录账号），必须传 `{ login: true }`：只认游戏登录凭据，带专用密钥会 401；`/account` 是按 `account_id` 查别人，不要用；响应里的 `bearer` 必须忽略。
    唯一允许落盘的凭据是玩家在「设置」页主动生成 / 粘贴的**专用 API 密钥**（`eclesiar_prod_…`，`localStorage` 键 `eclesiar-helper:api-key`），插件请求优先用它；不得打印完整密钥，不得发给任何第三方。
@@ -108,9 +116,9 @@
    允许的自动行为只有下面两个，且必须同时满足「玩家显式触发或确认、只读公开接口、有硬上限、可随时关闭、`destroy()` 清理」：
    - `goodsAuto`（`localStorage` 键 `eclesiar-helper:autoCompare`，**默认关闭**）：必须在设置页「功能开关」勾选并在提示「一轮上百次请求、可能拖慢启动并消耗额度」后点「仍然开启」才生效；按 `GOODS_CACHE_MS`（10 分钟）过期才重拉，只在前台标签页跑，失败退避 5 分钟。
    - `marketJump`：只在玩家从面板点「去市场」后运行，落地时读 `sessionStorage` 意图并点一次游戏自己的筛选按钮；只认文本或图标 `alt` 完全相等的可点控件（`button` / `role=button|tab|option` / `cursor:pointer`，不认 `div` / `span`——顶栏资源位也有同名文字；带 `href` 的链接一律不点），每个阶段（展开筛选 / 选分类 / 选品质）最多重试 10 秒，点不到就放弃并清掉意图。
-   另有第三种、**不属于「自动行为」**的读取入口：`ctx.onShow`（面板每次打开 / 切到某标签时补读一次，命中 TTL 就不发请求）。`storageValue` 的库存接口同理：只在仓库弹层出现、切换仓库实体（URL 变化）或凭据晚到时读一次，60 秒内复用缓存，页面静止的重扫不发请求——它不是定时刷新，也不能被别的功能借去当轮询。它由玩家操作触发、与点一次「刷新」等价，没有定时器，也不在后台跑；不要拿它当「定期刷新」用，更不要在它之外再加轮询。面板静止时的数据更新由玩家切标签 / 点刷新驱动。
+   另有第三种、**不属于「自动行为」**的读取入口：`ctx.onShow`（面板每次打开 / 切到某标签时补读一次，命中 TTL 就不发请求）。`storageValue` 的库存接口同理：只在仓库弹层出现、切换仓库实体（URL 变化）或凭据晚到时读一次，60 秒内复用缓存，页面静止的重扫不发请求——它不是定时刷新，也不能被别的功能借去当轮询。它由玩家操作触发、与点一次「刷新」等价，没有定时器，也不在后台跑；不要拿它当「定期刷新」用，更不要在它之外再加轮询。面板静止时的数据更新由玩家切标签 / 点刷新驱动。`bankValue` 的钱包余额同属这一档：只在银行弹层出现或凭据晚到时读一次（10 秒缓存），不另起轮询；仓库弹层的总计行也要货币部分（`bankValue.walletSummary()`），读的是同一份 `playerFeed.wallet`，同样只在弹层出现 / 凭据晚到时读一次。
 
-  `marketBadge` 另有一个 **60 秒本地重扫**（仅商品市场页、仅前台标签页）：它只重算本地 DOM，**自身不发请求**，是否补拉由 10 分钟 TTL 与失败退避决定（补拉失败退避 5 分钟）。没有它，页面静止时「缓存过期后重拉」永远等不到触发，因为平时的扫描只由页面 DOM 变化驱动。`workGold` 在游戏工作页、`wageGold` 与 `factoryValue` 在公司管理页、`storageValue` 在仓库弹层有同样的 60 秒本地重扫，规则与退避一致（`factoryValue` 与 `storageValue` 连补拉都没有，只重算）。
+  `marketBadge` 另有一个 **60 秒本地重扫**（仅商品市场页、仅前台标签页）：它只重算本地 DOM，**自身不发请求**，是否补拉由 10 分钟 TTL 与失败退避决定（补拉失败退避 5 分钟）。没有它，页面静止时「缓存过期后重拉」永远等不到触发，因为平时的扫描只由页面 DOM 变化驱动。`workGold` 在游戏工作页、`wageGold` 与 `factoryValue` 在公司管理页、`storageValue` 在仓库弹层、`bankValue` 在银行弹层有同样的 60 秒本地重扫，规则与退避一致（`factoryValue`、`storageValue` 与 `bankValue` 的重扫本身不发请求：`bankValue` 的换汇买单补拉由 TTL 与按币种 60 秒节流决定）。
 
   新增周期性请求或自动点击前，先改本节。
 
@@ -158,7 +166,7 @@ scripts/release.sh                     # 合并推送后刷新 jsDelivr 缓存�
 6. 面板（定位 / 开合 / 标签页）
 7. 路由钩子（`route`：包装 `pushState` / `replaceState`，订阅变化，`goto(path)` 跳转）
 8. 对外 UI 控制（`publicUi`）
-9. 内置功能（`fx` / `goods`（含 `goodsSnapshot`、`regionFeed`、`goodsAuto`）/ `marketBadge` / `workGold` / `wageGold` / `factoryValue` / `storageValue` / `regionJump` / `marketJump` / `business` / `about`，版本检查在 `about`）
+9. 内置功能（`fx` / `goods`（含 `goodsSnapshot`、`regionFeed`、`goodsAuto`）/ `marketBadge` / `workGold` / `wageGold` / `factoryValue` / `storageValue` / `bankValue` / `regionJump` / `marketJump` / `business` / `about`，版本检查在 `about`）
    - `9.0 数据访问层`：`apiCache`（请求层）与 `API_TTL` / `API_COOLDOWN` / `API_COOLDOWN_429` 常量；`9.1` 起才是请求出口 `apiClient` 与各功能
 10. 启动与销毁
 11. 公开 API

@@ -5317,12 +5317,14 @@
   /* -------- 9.2b 玩家信息：账号 id / 国籍 / 所在国家，以及公开资料里的经济技能 -------- */
 
   /**
-   * playerFeed 只取三个字段，各模块共用同一份缓存：
+   * playerFeed 只取四个字段，各模块共用同一份缓存：
    *  - accountId：账号 id，只用来拼公开资料地址；
    *  - nationalityId：玩家国籍，「销售」时用来判断本国免进口税；
    *  - countryId：当前所在国家（region.country.id），
    *    商品市场里的价格按「所在国市场的本币」计价（上架表单的单价 / 实收金额就是这种），
-   *    折算成黄金必须知道这一条。
+   *    折算成黄金必须知道这一条；
+   *  - wallet：钱包余额 `[{ id, amount }]`（只留大于 0 的项），银行页「货币清单」折金用；
+   *    金额是接口原值，不格式化、不展示币种名。
    * 固定用 POST /account/getuser（只认游戏登录凭据，带专用密钥会 401），
    * 结果只存内存，不展示原字段、不打印、不上报、不落盘；响应里的 bearer 等字段一律忽略。
    */
@@ -5347,10 +5349,24 @@
       const country = region && typeof region === 'object' ? region.country : null;
       const rawCountry = country && country.id != null ? country.id : account && account.country_id;
       const rawId = account && account.id != null ? account.id : data && data.id;
+      // 钱包余额：id → 金额。只留持有中的币种（0 余额页面本来也不列），算进总值只会多一行说明
+      const rawWallet =
+        (account && account.wallet && typeof account.wallet === 'object' ? account.wallet : null) ||
+        (data && data.wallet && typeof data.wallet === 'object' ? data.wallet : null);
+      const wallet = [];
+      if (rawWallet) {
+        Object.keys(rawWallet).forEach((key) => {
+          const id = Number(key);
+          const amount = Number(rawWallet[key]);
+          if (!Number.isFinite(id) || !Number.isFinite(amount) || !(amount > 0)) return;
+          wallet.push({ id, amount });
+        });
+      }
       return {
         accountId: Number(rawId) || 0,
         nationalityId: Number(rawNationality) || 0,
-        countryId: Number(rawCountry) || 0
+        countryId: Number(rawCountry) || 0,
+        wallet
       };
     };
 
@@ -5379,6 +5395,10 @@
       },
       get countryId() {
         return info ? info.countryId : 0;
+      },
+      /** 钱包余额 `[{ id, amount }]`；还没拉到 / 没有余额时是空数组。 */
+      get wallet() {
+        return info && Array.isArray(info.wallet) ? info.wallet : [];
       },
       ensure,
       /**
@@ -10422,9 +10442,12 @@
       'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",' +
       '"Microsoft YaHei",sans-serif;font-weight:600;line-height:1.2;letter-spacing:.01em;' +
       'margin-left:6px;font-size:11px;cursor:help;';
+    /** 总计行一行三项：总资产 / 仓库商品总价值 / 持有货币总价值；窄屏换行。 */
     const ROW_STYLE =
-      'display:flex;align-items:center;gap:3px;font-size:11.5px;font-weight:600;' +
-      'line-height:1.3;cursor:help;white-space:nowrap;';
+      'display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:11.5px;font-weight:600;' +
+      'line-height:1.3;white-space:nowrap;';
+    const FIGURE_STYLE =
+      'display:inline-flex;align-items:center;gap:2px;white-space:nowrap;cursor:help;line-height:1.3;';
     /** 「价值 / 仓库商品总价值」用偏冷的浅灰，跟后面的金色数字分开，免得糊成一片。 */
     const LABEL_COLOR = '#93a1b5';
     const MUTED_COLOR = '#8a97a8';
@@ -10439,6 +10462,7 @@
     let warmTries = 0;
     let offMarkets = null;
     let offRates = null;
+    let offWallet = null;
     /** 这一轮重扫要不要去问接口：只有玩家动作（开弹层 / 切仓库）触发的才允许。 */
     let pendingNoFetch = false;
     /** 已在调试日志里报过「没有行情」的物品，避免每轮重扫刷屏。 */
@@ -10840,41 +10864,125 @@
         .join('\n');
     }
 
-    function paintTotal(root, sum, live) {
+    const MONEY_TAIL = '按当前最优换汇买单（卖法币换黄金，未计手续费）折算，与银行页同口径';
+
+    /** 总计里的 0 是有效值（「还没加载完」也按 0 计），不能用 fxGold 的「—」表示。 */
+    function goldText(value) {
+      return value > 0 ? fxGold(value) : '0';
+    }
+
+    /** 单项：词浅灰、数值金色、图标在后；value=null 时整格转灰显示「—」。 */
+    function buildFigure(label, value, partial, title) {
+      const box = document.createElement('span');
+      box.style.cssText = FIGURE_STYLE;
+
+      const word = document.createElement('span');
+      word.textContent = label;
+      word.style.color = value == null ? MUTED_COLOR : LABEL_COLOR;
+      box.appendChild(word);
+
+      if (value == null) {
+        const dash = document.createElement('span');
+        dash.textContent = ' —';
+        dash.style.color = MUTED_COLOR;
+        box.appendChild(dash);
+        box.title = title;
+        return box;
+      }
+
+      const num = document.createElement('span');
+      num.textContent = ' ≈ ' + goldText(value) + (partial ? '*' : '');
+      num.style.color = GOLD_COLOR;
+      box.appendChild(num);
+      box.appendChild(document.createTextNode(' '));
+      box.appendChild(buildGoldIcon(11));
+      box.title = title;
+      return box;
+    }
+
+    function moneyTitle(wallet) {
+      const head =
+        '持有货币总价值：钱包内 ' +
+        wallet.wallet.length +
+        ' 种货币，已计价 ' +
+        (wallet.wallet.length - wallet.pending.length) +
+        ' 种';
+      return [head]
+        .concat(wallet.lines)
+        .concat(wallet.pending.length ? ['* 未计入：' + wallet.pending.join('；')] : [])
+        .concat(['合计 ' + goldText(wallet.total) + ' 金'])
+        .concat([MONEY_TAIL])
+        .join('\n');
+    }
+
+    /** 未加载的项按 0 计入总资产，说明里点名，别让数字看着像已经算全了。 */
+    function assetsTitle(sum, wallet) {
+      const goods = sum && sum.pricedQty ? goldText(sum.total) + ' 金' : '还没读到（按 0 计）';
+      const money = wallet.ready ? goldText(wallet.total) + ' 金' : '还没读到（按 0 计）';
+      const assets = (sum && sum.pricedQty ? sum.total : 0) + wallet.total;
+      const notes = [];
+      if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
+      if (!wallet.ready) notes.push('* 钱包余额还没读到，按 0 计入');
+      else if (wallet.pending.length) {
+        notes.push('* 另有 ' + wallet.pending.length + ' 种货币没有可用的换汇买单，未计入');
+      }
+      return ['总资产 = 仓库商品总价值 + 持有货币总价值', '仓库商品：' + goods, '持有货币：' + money]
+        .concat(notes)
+        .concat(['合计 ' + goldText(assets) + ' 金' + (notes.length ? '（有未计入项）' : '')])
+        .join('\n');
+    }
+
+    /**
+     * 总计行三项：最左「总资产」（商品 + 货币，未加载的项按 0 计）、
+     * 中间沿用「仓库商品总价值」、右边「持有货币总价值」。
+     */
+    function paintTotal(root, sum, live, allowFetch) {
       // 容量条在 `.storage-hero` 里，不在滚动区 `.storage-body` 内
       const block = totalBlock(storageHero() || (root.parentElement || root));
       if (!block) return;
       const row = ensureTotalRow(block);
       live.add(row);
 
-      const key = sum
-        ? 'ok|' + sum.total + '|' + sum.units + '|' + sum.pricedQty + '|' + sum.unpricedQty + '|' + sum.unknownQty
-        : 'none|' + stateTag();
+      const wallet = bankValue.walletSummary(allowFetch);
+      const goodsTotal = sum && sum.pricedQty ? sum.total : 0;
+      const goodsPartial = Boolean(sum && (sum.unpricedQty || sum.unknownQty));
+      const moneyPartial = wallet.pending.length > 0;
+      const assets = goodsTotal + wallet.total;
+      const assetsPartial = goodsPartial || moneyPartial || !sum || !wallet.ready;
+
+      const key = [
+        'ok',
+        assets,
+        assetsPartial ? 1 : 0,
+        sum ? sum.total + 'x' + sum.units + 'x' + sum.pricedQty : 'pending',
+        goodsPartial ? 1 : 0,
+        wallet.ready ? 1 : 0,
+        wallet.total,
+        wallet.pending.length
+      ].join('|');
       if (row.getAttribute('data-key') === key) return;
       row.setAttribute('data-key', key);
       row.textContent = '';
 
-      const label = document.createElement('span');
-      label.textContent = '仓库商品总价值';
-      label.style.color = sum && sum.pricedQty ? LABEL_COLOR : MUTED_COLOR;
-      row.appendChild(label);
+      const goodsTitle =
+        sum && sum.pricedQty
+          ? totalTitle(sum)
+          : sum && !sum.units
+            ? '仓库里目前没有物品'
+            : pendingReason();
 
-      if (!sum || !sum.pricedQty) {
-        const dash = document.createElement('span');
-        dash.textContent = '—';
-        dash.style.color = MUTED_COLOR;
-        row.appendChild(dash);
-        row.title = sum && !sum.units ? '仓库里目前没有物品' : pendingReason();
-        return;
-      }
-
-      const num = document.createElement('span');
-      num.textContent = '≈ ' + fxGold(sum.total) + (sum.unpricedQty || sum.unknownQty ? '*' : '');
-      num.style.color = GOLD_COLOR;
-      row.appendChild(num);
-      row.appendChild(document.createTextNode(' '));
-      row.appendChild(buildGoldIcon(11));
-      row.title = totalTitle(sum);
+      row.appendChild(buildFigure('总资产', assets, assetsPartial, assetsTitle(sum, wallet)));
+      row.appendChild(
+        buildFigure('仓库商品总价值', sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle)
+      );
+      row.appendChild(
+        buildFigure(
+          '持有货币总价值',
+          wallet.ready ? wallet.total : null,
+          moneyPartial,
+          wallet.ready ? moneyTitle(wallet) : '钱包余额还没读到：等账号信息返回后会自动更新（按 0 计入总资产）'
+        )
+      );
     }
 
     /** allowFetch=false 的那一轮（页面静止重扫）不请求库存，只按缓存重算。 */
@@ -10901,7 +11009,7 @@
           paintGroupBadge(group, value, live);
         });
 
-        paintTotal(root, sum, liveTotal);
+        paintTotal(root, sum, liveTotal, allowFetch !== false);
       }
 
       // 分组被筛选掉 / 弹层关掉时留下的残留，只删自己的节点
@@ -10976,6 +11084,12 @@
           if (running) schedule(false);
         });
       }
+      // 钱包余额（getuser）晚到 / 交易后刷新：货币总价值与总资产跟着重算
+      if (!offWallet) {
+        offWallet = playerFeed.watch(() => {
+          if (running) schedule(true);
+        });
+      }
       warmUp();
       if (typeof MutationObserver === 'function') {
         observer = new MutationObserver(() => {
@@ -10994,6 +11108,10 @@
       if (offRates) {
         offRates();
         offRates = null;
+      }
+      if (offWallet) {
+        offWallet();
+        offWallet = null;
       }
       if (observer) {
         observer.disconnect();
@@ -11042,6 +11160,639 @@
     });
 
     return {
+      start,
+      stop,
+      sync
+    };
+  })();
+
+  /* -------- 9.4a4 银行钱包价值：货币清单总值 + 每张货币卡片折金 -------- */
+
+  /**
+   * 银行页（`/bank`；弹层里出现 `.bank-modal-body` 就算在场）两处标注：
+   *  - 「货币清单」标题右侧「总价值 ≈ XXXX ⬤」：钱包里所有货币按「卖出换金」折算后相加；
+   *  - 每张货币卡片金额右侧「≈ XXXX ⬤」：该币种单独折金。
+   *
+   * 金额来自 `POST /account/getuser` 的 `wallet`（`playerFeed.wallet`，货币 id → 金额），
+   * 页面只用来定位插入点与币种代码；接口是原值，页面金额只在钱包晚到 / 缺项时兜底。
+   * 汇率走 coinBook 的 BUY 方向（卖法币换黄金，吃别人的买单），与商品销售、税费折金同口径。
+   * 金币卡按面值 1:1 计（它本身就是黄金），不查行情、不标徽标。
+   */
+  const bankValue = (() => {
+    /** 卡片徽标、总值各带一个属性，扫描收尾时按它清残留。 */
+    const ATTR = 'data-eh-bank-value';
+    const TOTAL_ATTR = 'data-eh-bank-total';
+    /** 金额叶子：「2.887」「1,234.5」——只用来兜底配对，真实金额优先取钱包。 */
+    const AMOUNT_RE = /^-?\d{1,3}(?:,\d{3})*(?:\.\d+)?$|^-?\d+(?:\.\d+)?$/;
+    /** 法币代码：PEN / PTE / CNY…（金币卡这一列写的是「金币」，不算代码）。 */
+    const CODE_RE = /^[A-Z]{2,5}$/;
+    /** 金币卡的代码列写的是「金币」/「Gold」，不是法币代码。 */
+    const GOLD_RE = /^(金币|gold)$/i;
+    const SCAN_DELAY = 150;
+    /** 弹层内容异步渲染：先密扫几次，之后交给 DOM 变化与本地重扫。 */
+    const WARMUP_GAP = 800;
+    const WARMUP_TRIES = 8;
+    /** 页面静止时的低频重扫：只重算本地 DOM，是否补拉由 10 分钟 TTL 与退避决定。 */
+    const IDLE_SCAN_MS = 60 * 1000;
+    /** 换汇挂单补拉节流：页面重扫不能变成对接口的轮询。 */
+    const RATE_KICK_MS = 60 * 1000;
+    const RATE_RETRY_MS = 5 * 60 * 1000;
+    const LABEL_COLOR = '#93a1b5';
+    const MUTED_COLOR = '#8a97a8';
+    const GOLD_COLOR = '#e8b14a';
+    const TAIL = '按当前最优换汇买单（卖法币换黄金，未计手续费）折算，仅供参考';
+    /** 标题所在的那一行是 uppercase + tracking，徽标要把这两项覆盖回正常。 */
+    const TOTAL_STYLE =
+      'display:inline-flex;align-items:center;gap:2px;flex:none;white-space:nowrap;' +
+      'font:600 10.5px/1.2 -apple-system,BlinkMacSystemFont,"PingFang SC",' +
+      '"Hiragino Sans GB","Microsoft YaHei",sans-serif;letter-spacing:0;text-transform:none;' +
+      'cursor:help;';
+    const CARD_STYLE =
+      'display:inline-flex;align-items:center;gap:2px;flex:none;white-space:nowrap;' +
+      'font:600 10px/1.2 -apple-system,BlinkMacSystemFont,"PingFang SC",' +
+      '"Hiragino Sans GB","Microsoft YaHei",sans-serif;letter-spacing:0;cursor:help;';
+
+    let running = false;
+    let observer = null;
+    let timer = 0;
+    let idleTimer = 0;
+    let warmTimer = 0;
+    let warmTries = 0;
+    let offWallet = null;
+    let offRates = null;
+    /** 货币代码 → id；只有 `/countries/summary` 里有这份映射。 */
+    let currencyMap = null;
+    /** 货币 id → 代码，以及「哪些 id 是国家法币」：不在集合里的就是金币。 */
+    let currencyCodeById = null;
+    let currencyIds = null;
+    let currencyAsked = false;
+    /** 币种 id → 下次允许补拉的时间。 */
+    const rateKick = new Map();
+    /** 已在调试日志里报过的「未识别」代码，避免每轮重扫刷屏。 */
+    const unknownCodes = new Set();
+
+    /** 银行弹层本体：游戏自己的 `.bank-modal-body`，弹层关掉它就没了。 */
+    const bankBody = () => (document.body ? document.body.querySelector('.bank-modal-body') : null);
+
+    /**
+     * 标题行 = 含「货币清单」文本的那一行；货币网格 = 它的下一个兄弟（class 带 grid）。
+     * 弹层还在渲染 / 结构变了就返回 null，等下一轮重扫。
+     */
+    function readView(root) {
+      let titleEl = null;
+      const spans = root.querySelectorAll('span');
+      for (let i = 0; i < spans.length && !titleEl; i += 1) {
+        if (spans[i].children.length) continue;
+        if ((spans[i].textContent || '').trim() !== '货币清单') continue;
+        titleEl = spans[i];
+      }
+      if (!titleEl) return null;
+
+      const titleBox = titleEl.parentElement;
+      const titleRow = titleBox ? titleBox.parentElement : null;
+      if (!titleBox || !titleRow) return null;
+
+      let grid = titleRow.nextElementSibling;
+      if (!grid || grid.tagName !== 'DIV' || !/(^|\s)grid(\s|$)/.test(String(grid.className || ''))) {
+        // 兜底只认 `.bank-modal-body` 的直接子元素：hero 区里的指标网格不是货币清单
+        grid = null;
+        Array.from(root.children).forEach((child) => {
+          if (child.tagName !== 'DIV') return;
+          if (/(^|\s)grid(\s|$)/.test(String(child.className || ''))) grid = child;
+        });
+      }
+      if (!grid) return null;
+
+      const cards = [];
+      Array.from(grid.children).forEach((card) => {
+        const info = readCard(card);
+        if (info) cards.push(info);
+      });
+      return { titleBox, titleRow, cards };
+    }
+
+    /**
+     * 一张货币卡片：金额是行内最后一个纯数字 span，它前面的两个叶子 span 是名称与代码。
+     * 插入点是金额 span 的父级（游戏自己的 flex 行），徽标追加在金额后面。
+     */
+    function readCard(card) {
+      let amountEl = null;
+      const spans = card.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i += 1) {
+        const span = spans[i];
+        if (span.children.length) continue;
+        if (AMOUNT_RE.test((span.textContent || '').trim())) amountEl = span;
+      }
+      if (!amountEl || !amountEl.parentElement) return null;
+
+      const rowEl = amountEl.parentElement;
+      let name = '';
+      let code = '';
+      const rowSpans = rowEl.querySelectorAll('span');
+      for (let i = 0; i < rowSpans.length; i += 1) {
+        const span = rowSpans[i];
+        if (span === amountEl || span.children.length) continue;
+        const text = (span.textContent || '').trim();
+        if (!text) continue;
+        if (!name) name = text;
+        else if (!code) code = text;
+      }
+      if (!code) code = name;
+      // 只认法币代码或「金币」：hero 区的「绑定 / 可转让」之类不会被当成货币卡
+      if (!CODE_RE.test(code) && !GOLD_RE.test(code)) return null;
+
+      return {
+        rowEl,
+        amountEl,
+        code,
+        isGold: GOLD_RE.test(code) || GOLD_RE.test(name),
+        amount: parseAmount(amountEl.textContent)
+      };
+    }
+
+    function parseAmount(text) {
+      const value = Number(String(text == null ? '' : text).replace(/[,\s]/g, ''));
+      return Number.isFinite(value) ? value : 0;
+    }
+
+    function currencyIdOf(code) {
+      if (!currencyMap) {
+        ensureCurrencyMap();
+        return 0;
+      }
+      return currencyMap.get(String(code).toUpperCase()) || 0;
+    }
+
+    /**
+     * 货币代码 → 货币 id：走 fxFeed.ensureCountries（底层 apiCache 页面级条目），
+     * 并发合并、失败冷却都在那边，这里不自建重试计时。
+     */
+    function ensureCurrencyMap() {
+      if (currencyMap || currencyAsked) return;
+      if (apiClient.state !== 'ok') return;
+      currencyAsked = true;
+
+      fxFeed.ensureCountries().then(
+        (list) => {
+          const map = new Map();
+          const byId = new Map();
+          fxCurrencies(list).forEach((entry) => {
+            map.set(entry.code.toUpperCase(), entry.id);
+            byId.set(entry.id, entry.code);
+          });
+          currencyMap = map;
+          currencyCodeById = byId;
+          currencyIds = new Set(byId.keys());
+          log('银行折金：国家清单已就绪', map.size + ' 种货币');
+          schedule();
+        },
+        (err) => {
+          currencyAsked = false;
+          log('银行折金：国家清单读取失败', err && (err.message || err.code));
+        }
+      );
+    }
+
+    /**
+     * 黄金/单位法币（卖法币换黄金，吃别人的买单）；null = 没有买单；
+     * undefined = 还没拉到（含刚失败进冷却），这一轮先不画。
+     * 数据直接读 coinBook（与「汇率」面板共用同一套 key，10 分钟）：
+     *  - 命中缓存：直接用；
+     *  - 已过期：先拿旧值顶上，同时按币种节流补一次；
+     *  - 完全没有：补一次，这一轮先不画。
+     */
+    function rateOf(id, allowFetch) {
+      if (!id) return undefined;
+      const entry = coinBook.side(id, 'BUY');
+      const priceOf = (hit) => (hit.value.length ? hit.value[0].price : null);
+      const expired = Boolean(entry) && Date.now() - entry.at >= API_TTL.coin;
+      if (entry && !expired) return priceOf(entry);
+      if (apiClient.state !== 'ok') return entry ? priceOf(entry) : undefined;
+      // 页面静止重扫（allowFetch=false）只读缓存，不补拉
+      if (allowFetch === false) return entry ? priceOf(entry) : undefined;
+
+      const now = Date.now();
+      if (now < (rateKick.get(id) || 0)) return entry ? priceOf(entry) : undefined;
+      rateKick.set(id, now + RATE_KICK_MS);
+      coinBook.ensureMany([id]).then(schedule, (err) => {
+        rateKick.set(id, Date.now() + RATE_RETRY_MS);
+        log('银行折金：换汇买单补拉失败', (err && err.code) || (err && err.message) || err);
+        schedule();
+      });
+      return entry ? priceOf(entry) : undefined;
+    }
+
+    /**
+     * 钱包项与卡片配对：先按货币 id（钱包项的 key 就是货币 id），
+     * 再按金额兜底（页面与接口是同一份数字，只是页面可能格式化）。
+     * 一个钱包项只能配一张卡，避免同额货币被重复引用。
+     */
+    function bindWallet(cards, items) {
+      const used = new Set();
+      const take = (test) => {
+        for (let i = 0; i < items.length; i += 1) {
+          if (used.has(items[i].id)) continue;
+          if (!test(items[i])) continue;
+          used.add(items[i].id);
+          return items[i];
+        }
+        return null;
+      };
+
+      return cards.map((card) => {
+        const id = card.isGold ? 0 : currencyIdOf(card.code);
+        const hit =
+          (id ? take((item) => item.id === id) : null) ||
+          take((item) => Math.abs(item.amount - card.amount) <= Math.max(1e-9, card.amount * 1e-9));
+        return {
+          card,
+          id: hit ? hit.id : id,
+          amount: hit ? hit.amount : card.amount
+        };
+      });
+    }
+
+    /**
+     * 钱包折金汇总（不碰 DOM）：银行页与仓库总计行共用。
+     * 金额来自 `playerFeed.wallet`；金币按面值 1:1，法币按「卖出换金」的最优买单。
+     * 清单 / 汇率还没拉到的币种不计入 total，列进 pending，调用方按 0 处理并标 `*`。
+     * allowFetch=false（页面静止重扫）只读缓存，不发起请求。
+     */
+    function walletSummary(allowFetch) {
+      const wallet = playerFeed.wallet;
+      const ready = Boolean(playerFeed.info);
+      const ids = currencyIds;
+      const rows = [];
+      const pending = [];
+      const lines = [];
+      let total = 0;
+      let goldTotal = 0;
+      let currencyTotal = 0;
+
+      if (!ids && allowFetch !== false) ensureCurrencyMap();
+      if (!ready && allowFetch !== false) {
+        playerFeed.ensure().then(
+          () => {
+            if (running) schedule();
+          },
+          () => {
+            /* 凭据没到就先按 0 计，等 onAuth 再补 */
+          }
+        );
+      }
+
+      wallet.forEach((item) => {
+        const code = (currencyCodeById && currencyCodeById.get(item.id)) || '#' + item.id;
+
+        // 清单还没到：分不清金币与法币，先按未加载处理
+        if (!ids) {
+          pending.push(code + '：货币清单还没拉到');
+          return;
+        }
+        // 不在任何国家的法币里 = 金币（它本身就是黄金）
+        if (!ids.has(item.id)) {
+          total += item.amount;
+          goldTotal += item.amount;
+          rows.push({ id: item.id, code: '金币', amount: item.amount, value: item.amount, kind: 'gold' });
+          lines.push('金币 ' + fxGold(item.amount) + '（本身就是黄金，按面值 1:1）');
+          return;
+        }
+
+        const rate = rateOf(item.id, allowFetch);
+        if (rate === undefined) {
+          pending.push(code + '：换汇买单还没拉到');
+          return;
+        }
+        if (!(rate > 0)) {
+          pending.push(code + '：当前没有换汇买单');
+          return;
+        }
+
+        const value = item.amount * rate;
+        total += value;
+        currencyTotal += value;
+        rows.push({ id: item.id, code, amount: item.amount, rate, value, kind: 'currency' });
+        lines.push(
+          code + ' ' + fxGold(item.amount) + ' × ' + fxGold(rate) + ' 金/单位 = ' + fxGold(value) + ' 金'
+        );
+      });
+
+      return { ready, wallet, total, goldTotal, currencyTotal, pending, lines, rows };
+    }
+
+    function ensureCardBadge(rowEl, amountEl) {
+      let badge = amountEl.nextElementSibling;
+      if (badge && badge.hasAttribute(ATTR)) return badge;
+      badge = document.createElement('span');
+      badge.setAttribute(ATTR, '');
+      badge.style.cssText = CARD_STYLE;
+      amountEl.insertAdjacentElement('afterend', badge);
+      return badge;
+    }
+
+    /** 内容没变就不动 DOM，免得自己触发的 MutationObserver 空转。 */
+    function paintCardBadge(badge, key, tone, title, fill) {
+      if (badge.getAttribute('data-key') === key) return;
+      badge.setAttribute('data-key', key);
+      badge.style.color = tone === 'muted' ? MUTED_COLOR : GOLD_COLOR;
+      badge.textContent = '';
+      fill(badge);
+      badge.title = title;
+    }
+
+    function ensureTotalBadge(titleBox) {
+      let badge = titleBox.querySelector('[' + TOTAL_ATTR + ']');
+      if (badge) return badge;
+      badge = document.createElement('span');
+      badge.setAttribute(TOTAL_ATTR, '');
+      badge.style.cssText = TOTAL_STYLE;
+      titleBox.appendChild(badge);
+      return badge;
+    }
+
+    /** 「总价值」浅灰、数值金色、金图标在后；没数时整块转灰。 */
+    function paintTotalBadge(badge, key, total, priced, missing, lines) {
+      if (badge.getAttribute('data-key') === key) return;
+      badge.setAttribute('data-key', key);
+      badge.textContent = '';
+
+      const label = document.createElement('span');
+      label.textContent = '总价值';
+      label.style.color = priced ? LABEL_COLOR : MUTED_COLOR;
+      badge.appendChild(label);
+
+      if (!priced) {
+        const dash = document.createElement('span');
+        dash.textContent = ' —';
+        dash.style.color = MUTED_COLOR;
+        badge.appendChild(dash);
+        badge.title = missing.length ? missing.join('\n') : '钱包里还没有可折算的货币';
+        return;
+      }
+
+      const num = document.createElement('span');
+      num.textContent = ' ≈ ' + fxGold(total) + (missing.length ? '*' : '');
+      num.style.color = GOLD_COLOR;
+      badge.appendChild(num);
+      badge.appendChild(document.createTextNode(' '));
+      badge.appendChild(buildGoldIcon(11));
+
+      badge.title = lines
+        .concat(['合计 ' + fxGold(total) + ' 金'])
+        .concat(missing.length ? ['* 未计入：' + missing.join('；')] : [])
+        .concat([TAIL])
+        .join('\n');
+    }
+
+    function paintAll() {
+      if (!running || !document.body) return;
+      const live = new Set();
+      const liveTotal = new Set();
+      const root = bankBody();
+
+      if (root) {
+        const view = readView(root);
+        // 卡片还没渲染完（或钱包是空的）就先不留占位，等下一轮重扫
+        if (view && view.cards.length) {
+          const rows = bindWallet(view.cards, playerFeed.wallet);
+          const missing = [];
+          const lines = [];
+          let total = 0;
+          let priced = 0;
+
+          rows.forEach((row) => {
+            if (row.card.isGold) {
+              total += row.amount;
+              priced += 1;
+              lines.push('金币 ' + fxGold(row.amount) + '（本身就是黄金，按面值 1:1）');
+              return;
+            }
+
+            if (!row.id) {
+              const code = row.card.code;
+              if (!unknownCodes.has(code)) {
+                unknownCodes.add(code);
+                log('银行折金：货币未识别', code, '国家清单=' + (currencyMap ? currencyMap.size : '未就绪'));
+              }
+              missing.push(code + '：没有识别到对应的货币');
+              return;
+            }
+
+            const rate = rateOf(row.id);
+            if (rate === undefined) {
+              missing.push(row.card.code + '：换汇买单还没拉到');
+              return;
+            }
+            if (!(rate > 0)) {
+              missing.push(row.card.code + '：当前没有换汇买单');
+              const badge = ensureCardBadge(row.card.rowEl, row.card.amountEl);
+              live.add(badge);
+              paintCardBadge(
+                badge,
+                'none|' + row.card.code,
+                'muted',
+                '该货币当前没有换汇买单，无法折算成黄金',
+                (el) => {
+                  el.textContent = '—';
+                }
+              );
+              return;
+            }
+
+            const value = row.amount * rate;
+            total += value;
+            priced += 1;
+            lines.push(
+              row.card.code +
+                ' ' +
+                fxGold(row.amount) +
+                ' × ' +
+                fxGold(rate) +
+                ' 金/单位 = ' +
+                fxGold(value) +
+                ' 金'
+            );
+
+            // 买盘吃不下整笔余额时只提示，不按深度逐档折算（与「商品销售」面板同口径）
+            const capacity = coinBook.sellCapacity(row.id);
+            const depthNote =
+              capacity > 0 && capacity < row.amount
+                ? '\n注意：当前买单只挂到 ' + fxGold(capacity) + '，超出部分按最优价估算'
+                : '';
+
+            const badge = ensureCardBadge(row.card.rowEl, row.card.amountEl);
+            live.add(badge);
+            paintCardBadge(
+              badge,
+              'ok|' + value + '|' + rate + '|' + capacity,
+              'gold',
+              row.card.code +
+                '：' +
+                fxGold(row.amount) +
+                ' × ' +
+                fxGold(rate) +
+                ' 金/单位 = ' +
+                fxGold(value) +
+                ' 金' +
+                depthNote +
+                '\n' +
+                TAIL,
+              (el) => {
+                el.appendChild(document.createTextNode('≈ ' + fxGold(value) + ' '));
+                el.appendChild(buildGoldIcon(10));
+              }
+            );
+          });
+
+          const badge = ensureTotalBadge(view.titleBox);
+          liveTotal.add(badge);
+          paintTotalBadge(
+            badge,
+            'ok|' + total + '|' + priced + '|' + missing.length,
+            total,
+            priced,
+            missing,
+            lines
+          );
+        }
+      }
+
+      // 货币被筛掉 / 排序重建 / 弹层关掉后留下的残留，只删自己的节点
+      document.body.querySelectorAll('[' + ATTR + ']').forEach((node) => {
+        if (!live.has(node)) node.remove();
+      });
+      document.body.querySelectorAll('[' + TOTAL_ATTR + ']').forEach((node) => {
+        if (!liveTotal.has(node)) node.remove();
+      });
+    }
+
+    function schedule() {
+      if (!running) return;
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = 0;
+        paintAll();
+      }, SCAN_DELAY);
+    }
+
+    /** 弹层刚打开时卡片还在渲染，先密扫几次；只扫本地 DOM，请求由 TTL 与节流决定。 */
+    function warmUp() {
+      if (!running) return;
+      paintAll();
+      clearInterval(warmTimer);
+      warmTries = 0;
+      if (!document.querySelector('[' + TOTAL_ATTR + ']')) {
+        warmTimer = setInterval(() => {
+          if (!running || warmTries >= WARMUP_TRIES) {
+            clearInterval(warmTimer);
+            warmTimer = 0;
+            return;
+          }
+          warmTries += 1;
+          paintAll();
+        }, WARMUP_GAP);
+      }
+    }
+
+    function start() {
+      if (running || !marketBadge.enabled || !booted || destroyed || !document.body) return;
+      running = true;
+      if (!idleTimer) {
+        idleTimer = setInterval(() => {
+          if (!running || document.visibilityState !== 'visible') return;
+          schedule();
+        }, IDLE_SCAN_MS);
+      }
+      // 钱包来自 getuser：别的页面刷新过账号（交易后余额变了）就立刻重算
+      if (!offWallet) {
+        offWallet = playerFeed.watch(() => {
+          if (running) schedule();
+        });
+      }
+      // 换汇挂单被任何一处刷新（汇率面板 / 市场页）后，这里的两处标注重新折算
+      if (!offRates) {
+        offRates = apiCache.watch('/market/coin/get', () => {
+          if (running) schedule();
+        });
+      }
+      playerFeed.ensure().then(
+        () => {
+          if (running) schedule();
+        },
+        () => {
+          /* 凭据没到就先画页面金额兜底，等 onAuth 再补 */
+        }
+      );
+      warmUp();
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(() => {
+          if (running) schedule();
+        });
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      }
+    }
+
+    function stop() {
+      running = false;
+      if (offWallet) {
+        offWallet();
+        offWallet = null;
+      }
+      if (offRates) {
+        offRates();
+        offRates = null;
+      }
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      clearTimeout(timer);
+      clearInterval(idleTimer);
+      clearInterval(warmTimer);
+      timer = 0;
+      idleTimer = 0;
+      warmTimer = 0;
+      warmTries = 0;
+      rateKick.clear();
+      unknownCodes.clear();
+      // 只删自己加的徽标，游戏原有节点一个不动
+      document.querySelectorAll('[' + ATTR + ']').forEach((node) => node.remove());
+      document.querySelectorAll('[' + TOTAL_ATTR + ']').forEach((node) => node.remove());
+    }
+
+    /**
+     * 开关与路由走这里。银行是弹层，能从中枢按钮打开，所以不按路由判断，
+     * 靠 `.bank-modal-body` 是否在场决定画不画；观察器常驻期间只做本地扫描。
+     */
+    function sync() {
+      if (!marketBadge.enabled || !booted || destroyed) {
+        stop();
+        return;
+      }
+      start();
+      schedule();
+    }
+
+    // 凭据晚到 / 换凭据：钱包要按新凭据重读（apiCache 里的旧条目已被 dropSessionCache 清掉）
+    apiClient.onAuth(() => {
+      if (!running) return;
+      playerFeed.ensure().then(
+        () => {
+          if (running) schedule();
+        },
+        () => {}
+      );
+      schedule();
+    });
+
+    route.subscribe(sync);
+    on(document, 'visibilitychange', () => {
+      if (running && document.visibilityState === 'visible') schedule();
+    });
+
+    return {
+      /** 钱包折金汇总：银行页画卡片、仓库总计行算「持有货币总价值」都用它。 */
+      walletSummary,
       start,
       stop,
       sync
@@ -13838,11 +14589,12 @@
 
       on(badgeToggle, 'change', () => {
         marketBadge.setEnabled(badgeToggle.checked);
-        // 工作页 / 公司管理页 / 仓库折金跟随同一个开关
+        // 工作页 / 公司管理页 / 仓库 / 银行折金跟随同一个开关
         workGold.sync();
         wageGold.sync();
         factoryValue.sync();
         storageValue.sync();
+        bankValue.sync();
         ctx.log('金价换算', badgeToggle.checked ? '开' : '关');
       });
 
@@ -14377,6 +15129,7 @@
       wageGold.sync();
       factoryValue.sync();
       storageValue.sync();
+      bankValue.sync();
       // 整页跳进来时（SPA 没接住的那一档）地址里还带着商品 / 品质意图，补一次消费
       marketJump.start();
       // 「商品市场自动加载比价数据」开启时，启动就预抓一次行情（延迟几秒，先让游戏首屏跑完）
@@ -14409,6 +15162,7 @@
     wageGold.stop();
     factoryValue.stop();
     storageValue.stop();
+    bankValue.stop();
     marketJump.destroy();
     route.destroy();
     fxFeed.cancel();
