@@ -78,7 +78,7 @@ key 直接暴露在调试接口里，所以前缀有意义：`/market/coin/get`�
 apiCache.clear(true);   // 保留页面级条目
 coinBook.reset();       // 连「最近一次成功」的时间一起丢
 fxFeed.reset();         // 清展示快照，避免「旧价格 + 还没有数据」
-playerFeed.reset();     // 清账号三字段
+playerFeed.reset();     // 清账号字段（id / 国籍 / 所在国 / 钱包余额）
 profileFeed.reset();    // 清技能等级
 ```
 
@@ -158,7 +158,7 @@ profileFeed.reset();    // 清技能等级
 ### 3.5 `playerFeed` / `profileFeed`：账号与技能
 
 - `/account/getuser`（`POST`，只认登录凭据）与 `/user/profile/{id}`，**10 秒**；失败冷却 60 秒。
-- `playerFeed` 只保存三个字段：`accountId` / `nationalityId` / `countryId`，不展示原字段、不打日志。
+- `playerFeed` 只保存四个字段：`accountId` / `nationalityId` / `countryId` / `wallet`（钱包余额，货币 id → 金额，只留持有中的项），不展示原字段、不打日志。
 - `watch(fn)` 直接订阅 `/account/getuser` 这个 key（写入/清空时回调，参数是解析后的 info 或 `null`），所有面板的「当前位置」因此共用一条通知链。
 - `profileFeed` 用 `wantedId` 丢弃晚到的旧账号结果。
 
