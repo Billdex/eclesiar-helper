@@ -614,12 +614,20 @@
   }
 
   .eh-ver .eh-btn {
-    padding: 3px 10px;
+    padding: 2px 9px;
     border-radius: 999px;
-    font-size: 11.5px;
+    font-size: 11px;
   }
 
   .eh-ver a.eh-btn { line-height: 1.5; }
+
+  /* 版本行与下方安装链接之间留白，链接按钮同时收小一档 */
+  .eh-ver + .eh-links { margin-top: 10px; }
+
+  .eh-ver + .eh-links a {
+    padding: 3px 8px;
+    font-size: 11.5px;
+  }
 
   /* 版本号右侧的小字结果（「已是最新版本」/ 新版本号 / 失败原因） */
   .eh-ver__note {
