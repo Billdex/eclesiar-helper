@@ -2219,9 +2219,9 @@
 
   .eh-job-side .eh-go { width: 22px; height: 22px; margin: auto 0 0; }
 
-  /* ---------- 头部：版本号（紧跟主标题） ---------- */
+  /* ---------- 头部：版本号（紧跟主标题，注意别与设置页的 .eh-ver 行冲突） ---------- */
 
-  .eh-ver {
+  .eh-head__ver {
     flex: none;
     padding: 1px 5px;
     border: 1px solid rgba(232, 205, 143, .18);
@@ -2334,7 +2334,7 @@
       <header class="eh-head" data-role="head" title="拖动可移动面板，双击恢复自动跟随">
         <span class="eh-mark" aria-hidden="true">E</span>
         <div class="eh-title">Eclesiar 助手</div>
-        <span class="eh-ver" title="当前版本">v${VERSION}</span>
+        <span class="eh-head__ver" title="当前版本">v${VERSION}</span>
         <div class="eh-head__tools">
           <button class="eh-icon-btn" type="button" data-action="collapse"
             aria-label="收起面板" title="收起面板（Esc）">
