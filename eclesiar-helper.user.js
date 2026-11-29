@@ -159,7 +159,6 @@
 
   let hostObserver = null;
   let viewportObserver = null;
-  let statusTimer = 0;
   let suppressClickTimer = 0;
   let resizeFollowUp = 0;
   let lastViewportW = 0;
@@ -399,7 +398,7 @@
   }
 
   .eh-title {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
     font-size: 13px;
     font-weight: 600;
@@ -413,6 +412,7 @@
   .eh-head__tools {
     display: flex;
     gap: 4px;
+    margin-left: auto;
   }
 
   .eh-icon-btn {
@@ -2219,39 +2219,19 @@
 
   .eh-job-side .eh-go { width: 22px; height: 22px; margin: auto 0 0; }
 
-  /* ---------- 底栏 ---------- */
+  /* ---------- 头部：版本号（紧跟主标题） ---------- */
 
-  .eh-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+  .eh-ver {
     flex: none;
-    padding: 8px 14px;
-    border-top: 1px solid var(--eh-line);
-    background: rgba(0, 0, 0, .22);
-    font-size: 10.5px;
-    color: var(--eh-dim);
-  }
-
-  .eh-foot__status {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .eh-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: #8fd6a8;
-    box-shadow: 0 0 8px rgba(143, 214, 168, .7);
-  }
-
-  .eh-foot__hint {
+    padding: 1px 5px;
+    border: 1px solid rgba(232, 205, 143, .18);
+    border-radius: 5px;
     font-family: var(--eh-mono);
     font-size: 10px;
-    color: #5f6e85;
+    line-height: 1.4;
+    letter-spacing: .02em;
+    color: #c3b493;
+    white-space: nowrap;
   }
 
   /* ---------- 焦点与动效偏好 ---------- */
@@ -2354,6 +2334,7 @@
       <header class="eh-head" data-role="head" title="拖动可移动面板，双击恢复自动跟随">
         <span class="eh-mark" aria-hidden="true">E</span>
         <div class="eh-title">Eclesiar 助手</div>
+        <span class="eh-ver" title="当前版本">v${VERSION}</span>
         <div class="eh-head__tools">
           <button class="eh-icon-btn" type="button" data-action="collapse"
             aria-label="收起面板" title="收起面板（Esc）">
@@ -2365,13 +2346,6 @@
       </header>
       <nav class="eh-tabs" role="tablist" aria-label="功能模块" data-role="tabs"></nav>
       <div class="eh-body" data-role="body"></div>
-      <footer class="eh-foot">
-        <span class="eh-foot__status">
-          <i class="eh-dot" aria-hidden="true"></i>
-          <span data-role="status">运行中 · v${VERSION}</span>
-        </span>
-        <span class="eh-foot__hint">Alt+E</span>
-      </footer>
     `;
 
     shadow.appendChild(ball);
@@ -2385,7 +2359,6 @@
     dom.head = panel.querySelector('[data-role="head"]');
     dom.tabs = panel.querySelector('[data-role="tabs"]');
     dom.body = panel.querySelector('[data-role="body"]');
-    dom.status = panel.querySelector('[data-role="status"]');
 
     applyCriticalFallback();
   }
@@ -2920,7 +2893,6 @@
     on(head, 'dblclick', (event) => {
       if (event.target.closest('button, a')) return;
       publicUi.resetPanel();
-      flashStatus('面板已恢复自动跟随');
     });
 
     // 标签栏键盘导航（Shadow DOM 内要用 shadow.activeElement）
@@ -2935,15 +2907,6 @@
       next.focus();
       activateTab(next.dataset.feature);
     });
-  }
-
-  function flashStatus(text, duration) {
-    if (!dom.status) return;
-    clearTimeout(statusTimer);
-    dom.status.textContent = text;
-    statusTimer = window.setTimeout(() => {
-      dom.status.textContent = '运行中 · v' + VERSION;
-    }, duration || 2400);
   }
 
   /* =========================================================================
@@ -13573,7 +13536,6 @@
     destroyed = true;
 
     clearTimeout(resizeFollowUp);
-    clearTimeout(statusTimer);
     clearTimeout(suppressClickTimer);
     if (hostObserver) hostObserver.disconnect();
     // 先停自动刷新与页面上的徽标，再断开路由与接口
