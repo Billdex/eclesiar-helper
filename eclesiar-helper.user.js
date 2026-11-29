@@ -919,6 +919,19 @@
 
   .eh-fx-unit:hover { color: #cfc6b2; }
 
+  /* 全球汇率搜索：固定在「全球汇率」标题下方（只有列表滚），高度与其它页的搜索框一致 */
+  .eh-fx-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .eh-fx-search .eh-input {
+    flex: 1 1 auto;
+    padding: 4px 9px;
+    font-size: 11px;
+  }
+
   .eh-fx-unit:focus-visible {
     outline: 1px solid rgba(201, 165, 74, .55);
     outline-offset: 2px;
@@ -1148,6 +1161,9 @@
 
   /* 已经置顶的货币不再在全球列表里重复出现 */
   .eh-fx-row.is-pinned { display: none; }
+
+  /* 搜索不匹配的行留在 DOM 里（转圈与原地更新都不受影响），只是不显示 */
+  .eh-fx-row.is-filtered { display: none; }
 
   .eh-fx-pin-hint {
     margin: 0 0 2px;
@@ -5459,11 +5475,16 @@
         </div>
         <div class="eh-stick-bar">
           <div class="eh-h3">全球汇率</div>
+          <div class="eh-fx-search">
+            <input class="eh-input" type="search" data-role="query"
+                   placeholder="搜索 国名（中 / 英）或法币代码" autocomplete="off" spellcheck="false"
+                   aria-label="搜索国家名或法币代码" />
+          </div>
         </div>
         <div class="eh-stick-scroll">
           <p class="eh-fx-legend">
-            买入 = 花黄金买该国法币（吃卖单，价越低越好）；卖出 = 卖法币换黄金（吃买单，价越高越好）。
-            价格单位：黄金 / 1 单位法币。
+            买入 = 花黄金买该国法币（吃卖单，价越低越好）。<br />
+            卖出 = 卖法币换黄金（吃买单，价越高越好）。
           </p>
           <div class="eh-fx-pin" data-role="pins"></div>
           <div class="eh-fx-list" data-role="list"></div>
@@ -5481,6 +5502,7 @@
       const listEl = pane.querySelector('[data-role="list"]');
       const statusEl = pane.querySelector('[data-role="status"]');
       const refreshBtn = pane.querySelector('[data-role="refresh"]');
+      const queryEl = pane.querySelector('[data-role="query"]');
 
       // 目标额度只有一个数字（默认 10）：切换黄金 / 法币只换口径，不改输入框里的值
       let mode = ctx.storage.get('mode', 'gold') === 'currency' ? 'currency' : 'gold';
@@ -5496,6 +5518,8 @@
       let pinHint = '';
       let alive = true;
       let targetTimer = 0;
+      /** 搜索关键词（原始输入，比较时才 trim / 小写）。 */
+      let query = '';
 
       // 常驻的「暂无数据」提示，只在列表没有行时出现
       const emptyEl = document.createElement('p');
@@ -5523,8 +5547,36 @@
         return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
       };
 
+      /** 可见行数：置顶行 + 全球列表里既没被置顶收起、也没被搜索过滤掉的行。 */
+      const visibleCount = () => {
+        let count = 0;
+        rows.forEach((view) => {
+          if (view.el.classList.contains('is-pinned')) return;
+          if (view.el.classList.contains('is-filtered')) return;
+          count += 1;
+        });
+        pinViews.forEach((item) => {
+          if (!item.view.el.classList.contains('is-filtered')) count += 1;
+        });
+        return count;
+      };
+
       const syncEmpty = () => {
-        emptyEl.hidden = fxFeed.quotes.length > 0 || fxFeed.loading;
+        if (!alive) return;
+        if (fxFeed.loading || visibleCount() > 0) {
+          emptyEl.hidden = true;
+          return;
+        }
+        const keyword = query.trim();
+        if (!fxFeed.quotes.length) {
+          emptyEl.textContent = '还没有行情数据，点「刷新行情」抓取一次。';
+        } else if (keyword) {
+          emptyEl.textContent = '没有匹配「' + keyword + '」的货币。';
+        } else {
+          emptyEl.hidden = true;
+          return;
+        }
+        emptyEl.hidden = false;
       };
 
       const buildFlag = (quote) => buildFlagEl(quote.code, quote.avatar);
@@ -5601,6 +5653,8 @@
 
       const buildRow = (quote) => {
         const view = createRow(quote, null);
+        // 搜索过滤要读国名 / 法币，行情原地更新时这两项也可能变（国名以最新一条为准）
+        view.quote = quote;
         rows.set(quote.id, view);
         listEl.appendChild(view.el);
       };
@@ -5696,7 +5750,11 @@
         paintLine(view.sellLine, 'sell', bid, sell, code, '暂无买单');
       };
 
-      const paintRow = (quote) => paintView(rows.get(quote.id), quote);
+      const paintRow = (quote) => {
+        const view = rows.get(quote.id);
+        if (view) view.quote = quote;
+        paintView(view, quote);
+      };
 
       /* -------- 置顶：玩家国籍 / 当前所在国的汇率 -------- */
 
@@ -5833,6 +5891,9 @@
             : '没读到你的国籍与所在国家，暂时无法置顶本国汇率。';
         renderPins();
         syncPinnedInList();
+        // 置顶行可能刚从「没有」变成「有」：新的置顶行也要按当前搜索词过滤
+        applyFilter();
+        syncEmpty();
         ctx.ui.reposition();
       };
 
@@ -5869,6 +5930,30 @@
         });
       };
 
+      /** 搜索匹配：法币代码、英文国名、中文国名三路任一命中（不分大小写）。 */
+      const fxMatches = (quote, keyword) => {
+        if (!keyword) return true;
+        if (!quote) return false;
+        if (String(quote.code || '').toLowerCase().indexOf(keyword) !== -1) return true;
+        if (String(quote.country || '').toLowerCase().indexOf(keyword) !== -1) return true;
+        const locale = fxLocale(quote.code);
+        return Boolean(locale && locale[0].toLowerCase().indexOf(keyword) !== -1);
+      };
+
+      /**
+       * 搜索只切显示，不重排、不重建节点：行留在原来的位置，转圈与原地更新都不受影响。
+       * 置顶行也一起过滤——搜索时上面再留着不匹配的置顶行，看着像没生效。
+       */
+      const applyFilter = () => {
+        const keyword = query.trim().toLowerCase();
+        rows.forEach((view) => {
+          view.el.classList.toggle('is-filtered', !fxMatches(view.quote, keyword));
+        });
+        pinViews.forEach((item) => {
+          item.view.el.classList.toggle('is-filtered', !fxMatches(item.quote, keyword));
+        });
+      };
+
       /** 把共享行情同步到本标签：只增删改必要的行，转圈动画不会被打断。 */
       const sync = (kind, quote) => {
         if (!alive) return;
@@ -5893,11 +5978,13 @@
         }
 
         refreshBtn.disabled = fxFeed.loading;
-        syncEmpty();
         updateStatus();
         // 置顶行跟着同一份行情走，并同步隐藏列表里的同种货币
         repaintPins();
         syncPinnedInList();
+        // 搜索只切显示；排在重排前面，顺序怎么变都不影响过滤结果
+        applyFilter();
+        syncEmpty();
         // 加载中不动顺序，等收尾统一排，免得边填数边跳行
         if (!fxFeed.loading) sortList();
         if (kind === 'reset' || kind === 'done') ctx.ui.reposition();
@@ -6012,10 +6099,19 @@
       });
       on(targetInput, 'blur', restoreTarget);
 
+      // 搜索只过滤本页已有的行情：不重新请求，也不改排序
+      on(queryEl, 'input', () => {
+        query = queryEl.value || '';
+        applyFilter();
+        syncEmpty();
+        ctx.ui.reposition();
+      });
+
       // 面板在 Shadow DOM 内，游戏若在 document 上监听事件，拿到的 target 会被重定向成宿主元素，
       // 很容易被当成「在页面里按键」；这里把输入框的按键拦在组件内部，避免打字误触游戏快捷键。
       ['keydown', 'keypress', 'keyup'].forEach((type) => {
         on(targetInput, type, (event) => event.stopPropagation());
+        on(queryEl, type, (event) => event.stopPropagation());
       });
 
       on(modeBtn, 'click', () => {
@@ -10617,7 +10713,7 @@
       pane.innerHTML = `
         <div class="eh-stick-head">
           <div class="eh-biz-search">
-            <input class="eh-input" type="search" data-role="query" placeholder="搜索地区名、国家名（中 / 英）或法币" autocomplete="off" spellcheck="false" aria-label="搜索地区名、国家或法币" />
+            <input class="eh-input" type="search" data-role="query" placeholder="搜索 地区名、国家名（中 / 英）或法币" autocomplete="off" spellcheck="false" aria-label="搜索地区名、国家或法币" />
           </div>
           <div class="eh-biz-sorts">
             <span class="eh-biz-sorts__cap">排序</span>
@@ -11140,7 +11236,7 @@
    * 税费：各国税负与最低工资的对照表。
    *
    * 数据来源：
-   *  - 增值税 / 进口税 / 工资税 / 最低工资取自 /countries/summary 的 laws
+   *  - 增值税 / 进口税 / 工作税 / 最低工资取自 /countries/summary 的 laws
    *    （个别环境 summary 不带 laws，这时才补一次 /countries，与「销售」共用同一份缓存）；
    *  - 「折金」用 fxFeed 的卖法币换黄金最优价，与「市场」的销售口径一致；
    *  - 领土检查复用 regionFeed（与「工业」、商品比价的领土检查共用 10 分钟缓存），
@@ -11161,7 +11257,7 @@
         { key: 'total', label: '综合', dir: 1 },
         { key: 'vat', label: '增值税', dir: 1 },
         { key: 'importTax', label: '进口税', dir: 1 },
-        { key: 'workTax', label: '工资税', dir: 1 },
+        { key: 'workTax', label: '工作税', dir: 1 },
         { key: 'wage', label: '税前最低工资', dir: -1 },
         { key: 'taxGold', label: '最低工资税金', dir: 1 }
       ];
@@ -11172,7 +11268,7 @@
         <div class="eh-section">
           <div class="eh-tax-head">
             <div class="eh-biz-search">
-              <input class="eh-input" type="search" data-role="query" placeholder="搜索国家名（中 / 英）或法币" autocomplete="off" spellcheck="false" aria-label="搜索国家名或法币" />
+              <input class="eh-input" type="search" data-role="query" placeholder="搜索 国家名（中 / 英）或法币" autocomplete="off" spellcheck="false" aria-label="搜索国家名或法币" />
             </div>
             <div class="eh-biz-sorts">
               <span class="eh-biz-sorts__cap">排序</span>
@@ -11543,12 +11639,12 @@
           '<span class="eh-biz-cell"><em>进口税</em><b>' +
           percentText(row.importTax) +
           '</b></span>' +
-          '<span class="eh-biz-cell"><em>工资税</em><b>' +
+          '<span class="eh-biz-cell"><em>工作税</em><b>' +
           percentText(row.workTax) +
           '</b></span>' +
           '<span class="eh-biz-break"></span>' +
           wageCell +
-          goldCell('最低工资税金', row.taxGold, '工资税 × 税前最低工资，再按「卖币换金」最优价折算成黄金');
+          goldCell('最低工资税金', row.taxGold, '工作税 × 税前最低工资，再按「卖币换金」最优价折算成黄金');
         meta.title =
           '增值税 ' +
           percentText(row.vat) +
@@ -11560,7 +11656,7 @@
           (row.minWage == null ? '—' : wageText(row.minWage) + ' ' + row.code) +
           ' ≈ ' +
           (row.wageGold == null ? '暂无汇率' : goldText(row.wageGold) + ' 金') +
-          ' · 工资税 ' +
+          ' · 工作税 ' +
           percentText(row.workTax) +
           ' ⇒ 最低工资税金 ≈ ' +
           (row.taxGold == null ? '—' : goldText(row.taxGold) + ' 金');
@@ -11949,7 +12045,7 @@
       pane.innerHTML = `
         <div class="eh-stick-head">
           <div class="eh-biz-search">
-            <input class="eh-input" type="search" data-role="query" placeholder="搜索类型 / 公司 / 国家 / 法币 / 所有者" autocomplete="off" spellcheck="false" aria-label="搜索岗位" />
+            <input class="eh-input" type="search" data-role="query" placeholder="搜索 类型 / 公司 / 国家 / 法币 / 所有者" autocomplete="off" spellcheck="false" aria-label="搜索岗位" />
           </div>
           <div class="eh-job-tools">
             <label class="eh-job-min-wrap" title="最低税后工资（折合黄金）；留空或非法值按 1 金计">
@@ -12261,7 +12357,7 @@
         payEl.textContent = '税后 ' + fxPrice(row.net) + (row.code ? ' ' + row.code : '');
         payEl.title =
           (Number.isFinite(row.gross) ? '税前 ' + fxPrice(row.gross) + (row.code ? ' ' + row.code : '') : '税后薪资') +
-          (Number.isFinite(row.tax) ? ' · 工资税 ' + row.tax + '%' : '');
+          (Number.isFinite(row.tax) ? ' · 工作税 ' + row.tax + '%' : '');
         const goldEl = document.createElement('span');
         if (row.gold != null) {
           goldEl.appendChild(document.createTextNode('≈ ' + fxGold(row.gold) + ' '));
