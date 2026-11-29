@@ -621,6 +621,16 @@
 
   .eh-ver a.eh-btn { line-height: 1.5; }
 
+  /* 版本号右侧的小字结果（「已是最新版本」/ 新版本号 / 失败原因） */
+  .eh-ver__note {
+    font-size: 11px;
+    font-style: normal;
+    line-height: 1.4;
+    color: #8fd6a8;
+  }
+
+  .eh-ver__note[data-tone="warn"] { color: #d9a35e; }
+
   .eh-mono {
     font-family: var(--eh-mono);
     font-size: 11.5px;
@@ -12852,10 +12862,10 @@
           <div class="eh-h3">版本更新</div>
           <div class="eh-ver">
             <span>当前版本</span><b>v${VERSION}</b>
+            <em class="eh-ver__note" data-role="update-note" hidden></em>
             <button class="eh-btn" type="button" data-role="check">检查更新</button>
             <a class="eh-btn" href="${UPDATE_INSTALL_URL}" target="_blank" rel="noopener noreferrer" data-role="install" hidden>安装更新</a>
           </div>
-          <p class="eh-note" data-role="update-note" hidden></p>
           <p class="eh-links">
             <a href="${UPDATE_INSTALL_URL}" target="_blank" rel="noopener noreferrer">手动安装（jsDelivr）</a>
             <a href="${UPDATE_INSTALL_MIRROR}" target="_blank" rel="noopener noreferrer">备用（JSDMirror）</a>
@@ -13282,27 +13292,26 @@
         checkBtn.textContent = '检查中…';
         installLink.hidden = true;
         noteEl.hidden = false;
-        noteEl.className = 'eh-note';
-        noteEl.textContent = '正在检查更新…';
+        delete noteEl.dataset.tone;
+        noteEl.textContent = '正在检查…';
 
         try {
           const latest = await fetchLatestVersion(current.signal);
           if (!alive || controller !== current) return;
           const newer = compareVersions(latest, VERSION) > 0;
           installLink.hidden = !newer;
-          noteEl.className = newer ? 'eh-note is-warn' : 'eh-note is-ok';
-          noteEl.textContent = newer
-            ? '发现新版本 v' + latest + '，点「安装更新」覆盖安装，本地设置会保留。'
-            : '已是最新版本。';
+          if (newer) noteEl.dataset.tone = 'warn';
+          else delete noteEl.dataset.tone;
+          noteEl.textContent = newer ? '发现新版本 v' + latest : '已是最新版本';
         } catch (err) {
           if (!alive || controller !== current) return;
           const name = err && err.name;
           const timeout = Boolean(err && err.timeout) || name === 'AbortError' || name === 'TimeoutError';
           noteEl.hidden = false;
-          noteEl.className = 'eh-note is-warn';
+          noteEl.dataset.tone = 'warn';
           noteEl.textContent = timeout
-            ? '检查超时（网络不通或 CDN 太慢），可点下面的「手动安装」直接装。'
-            : '无法读取版本信息（可能被站点安全策略或网络拦截），可点下面的「手动安装」直接装。';
+            ? '检查超时，可点下方「手动安装」'
+            : '读取失败，可点下方「手动安装」';
         } finally {
           if (controller === current) {
             controller = null;
