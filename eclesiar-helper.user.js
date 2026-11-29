@@ -3374,6 +3374,8 @@
     account: 10 * 1000,
     profile: 10 * 1000,
     usage: 60 * 1000,
+    // 仓库库存（个人 / 国库 / 集团）：只在打开仓库时读一次，60 秒内切来切去不再请求
+    inventory: 60 * 1000,
     page: Infinity
   };
   /** 普通失败后的重试冷却：错误不写缓存，只在这段时间内不再问同一个 key。 */
@@ -10375,6 +10377,677 @@
     };
   })();
 
+  /* -------- 9.4a3 仓库物品价值：分类徽标 + 总计 -------- */
+
+  /**
+   * 仓库弹层（`/storage`、`/storage/country/{id}`、`/storage/holding/{id}`）两处标注：
+   *  - 分类分组标题右侧「价值 XXXX ⬤」：该类的全部库存按「件数 × 该商品全球最低采购价」折算；
+   *  - 容量图例下面一行「仓库商品总价值 ≈ XXXX ⬤」：整座仓库（个人 / 国库 / 集团）合计。
+   *
+   * 库存走接口：个人 `GET /account/inventory`、国库 `GET /country/{id}/inventory`、
+   * 集团 `GET /holding/{id}/inventory`。都只读、只存内存（`apiCache` 60 秒），不落盘、不打日志明细。
+   * 单价仍只读 `goodsFeed` 已有的行情（面板「市场」页抓过或开了自动比价才有），本模块不抓行情。
+   * 页面只用来定位插入点与分类分组；数量以接口为准，所以筛选 / 搜索不会改变价值。
+   */
+  const storageValue = (() => {
+    /** 分组徽标、总计行各带一个属性，扫描收尾时按它清残留。 */
+    const ATTR = 'data-eh-storage-value';
+    const TOTAL_ATTR = 'data-eh-storage-total';
+    /** 分组行的统计文本：「1 堆 · 129」——只用来定位分组标题，数值以接口为准。 */
+    const STACK_RE = /^([\d,]+)\s*堆\s*[·•]\s*([\d,]+)$/;
+    const SCAN_DELAY = 150;
+    /** 弹层内容异步渲染：先密扫几次，之后交给 DOM 变化与本地重扫。 */
+    const WARMUP_GAP = 800;
+    const WARMUP_TRIES = 8;
+    /** 页面静止时的低频重扫：只重算本地 DOM，不发请求。 */
+    const IDLE_SCAN_MS = 60 * 1000;
+    /** 接口分类 → 页面分组标题（页面把 Aircraft 也归在「武器」下，与接口 weapons 一致）。 */
+    const GROUP_TITLE_BY_TYPE = {
+      food: '食物',
+      weapons: '武器',
+      tickets: '机票',
+      raw: '原料'
+    };
+    /** 页面分组标题 → 接口分类；「其他」「ETC」不在表里，整组不画。 */
+    const TYPE_BY_TITLE = {
+      食物: 'food',
+      武器: 'weapons',
+      机票: 'tickets',
+      原料: 'raw',
+      原材料: 'raw'
+    };
+    const INVENTORY_OPTS = { ttl: 'inventory', namespace: 'inventory' };
+    const BASE_STYLE =
+      'display:inline-flex;align-items:center;gap:2px;flex:none;white-space:nowrap;' +
+      'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",' +
+      '"Microsoft YaHei",sans-serif;font-weight:600;line-height:1.2;letter-spacing:.01em;' +
+      'margin-left:6px;font-size:11px;cursor:help;';
+    const ROW_STYLE =
+      'display:flex;align-items:center;gap:3px;font-size:11.5px;font-weight:600;' +
+      'line-height:1.3;cursor:help;white-space:nowrap;';
+    /** 「价值 / 仓库商品总价值」用偏冷的浅灰，跟后面的金色数字分开，免得糊成一片。 */
+    const LABEL_COLOR = '#93a1b5';
+    const MUTED_COLOR = '#8a97a8';
+    const GOLD_COLOR = '#e8b14a';
+    const TAIL = '按各国市场最低卖单价（全球最低采购价）折算，与面板「市场」页的「采购」列同口径';
+
+    let running = false;
+    let observer = null;
+    let timer = 0;
+    let idleTimer = 0;
+    let warmTimer = 0;
+    let warmTries = 0;
+    let offMarkets = null;
+    let offRates = null;
+    /** 这一轮重扫要不要去问接口：只有玩家动作（开弹层 / 切仓库）触发的才允许。 */
+    let pendingNoFetch = false;
+    /** 已在调试日志里报过「没有行情」的物品，避免每轮重扫刷屏。 */
+    const missingLogged = new Set();
+
+    /** 当前仓库的库存接口状态：key 变化（切换个人 / 国库 / 集团）就整份作废。 */
+    let invKey = '';
+    let invEntry = null;
+    let invLoading = false;
+    let invError = null;
+    let invRetryAt = 0;
+    /** summarize 结果缓存：库存条目或行情没变就不重算（DOM 变化可能很频繁）。 */
+    let sumCache = null;
+    let sumKey = '';
+
+    /** 仓库弹层本体：游戏自己的 `.storage-body`，弹层关掉它就没了。 */
+    const storageBody = () => (document.body ? document.body.querySelector('.storage-body') : null);
+
+    /**
+     * 当前是哪座仓库：接口路径由 URL 决定（切换仓库实体游戏会换路由）。
+     * `/storage` = 个人；`/storage/country/{id}` = 国库；`/storage/holding/{id}` = 集团。
+     * 仓库能在别的页面用快捷键打开，那种情况按个人仓库处理。
+     */
+    function currentSource() {
+      const path = route.current.split(/[?#]/)[0];
+      const country = /(^|\/)storage\/country\/(\d+)(\/|$)/.exec(path);
+      if (country) return { kind: 'country', key: '/country/' + country[2] + '/inventory' };
+      const holding = /(^|\/)storage\/holding\/(\d+)(\/|$)/.exec(path);
+      if (holding) return { kind: 'holding', key: '/holding/' + holding[2] + '/inventory' };
+      if (/(^|\/)storage(\/|$)/.test(path)) return { kind: 'account', key: '/account/inventory' };
+      return storageBody() ? { kind: 'account', key: '/account/inventory' } : null;
+    }
+
+    /**
+     * 读取当前仓库的库存。命中 60 秒缓存就不发请求；失败 60 秒内不再重试。
+     * allowFetch=false 的那一轮（页面静止重扫）只读缓存，不主动发请求。
+     */
+    function ensureInventory(src, allowFetch) {
+      if (!src || !src.key) return;
+      if (invKey !== src.key) {
+        invKey = src.key;
+        invEntry = null;
+        invError = null;
+        invRetryAt = 0;
+        sumCache = null;
+        sumKey = '';
+      }
+
+      // 缓存里已有新鲜结果：直接拿来用（切回来时不用再请求）
+      if (apiCache.fresh(src.key)) {
+        const hit = apiCache.peek(src.key);
+        if (hit) invEntry = hit;
+        return;
+      }
+
+      if (!allowFetch) return;
+      if (invLoading || Date.now() < invRetryAt) return;
+
+      invLoading = true;
+      apiCache
+        .ensure(src.key, () => apiClient.call(src.key, { login: true, object: true }), INVENTORY_OPTS)
+        .then((entry) => {
+          if (invKey !== src.key) return;
+          invEntry = entry || null;
+          invError = null;
+          invLoading = false;
+          schedule(true);
+        })
+        .catch((err) => {
+          if (invKey !== src.key) return;
+          invLoading = false;
+          invError = err;
+          // apiCache 自己也有冷却；这里多一层是为了别让每轮重扫都走一遍失败链
+          invRetryAt = Date.now() + API_COOLDOWN;
+          schedule(true);
+        });
+    }
+
+    /**
+     * 分组：`<div class="mb-2 flex …"><span>食物</span><span>1 堆 · 129</span><div 横线/></div>`
+     * 后面紧跟卡片网格。只认「N 堆 · M」这个统计 span，分组名取它前面那个 span。
+     */
+    function readGroups(root) {
+      const groups = [];
+      const spans = root.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i += 1) {
+        const span = spans[i];
+        if (span.children.length) continue;
+        const match = STACK_RE.exec((span.textContent || '').replace(/\s+/g, ' ').trim());
+        if (!match) continue;
+
+        const head = span.parentElement;
+        if (!head || !head.parentElement) continue;
+
+        let title = '';
+        for (let j = 0; j < head.children.length; j += 1) {
+          const child = head.children[j];
+          if (child === span) break;
+          if (child.tagName === 'SPAN') title = (child.textContent || '').trim();
+        }
+        groups.push({ head, countEl: span, title });
+      }
+      return groups;
+    }
+
+    /** 中文名：接口给的是英文 api 名（Food / Weapon / Aircraft …）。 */
+    function zhOf(api) {
+      const meta = GOODS_META.get(api);
+      return meta ? meta.zh : api;
+    }
+
+    /**
+     * 某商品某一档的全球最低采购价（金/件）：成品先查该品质档、再退回 `#0`；原料只查 `#0`。
+     * 只读 goodsFeed 已有的行情，不发请求。
+     */
+    function bestOf(api, quality) {
+      if (!GOODS_META.has(api)) return null;
+      const keys = quality > 0 ? [api + '#' + quality, api + '#0'] : [api + '#0'];
+      for (let i = 0; i < keys.length; i += 1) {
+        const hit = goodsFeed.bestGold(keys[i]);
+        if (hit && hit.gold > 0) {
+          return { key: keys[i], gold: hit.gold, country: hit.country, code: hit.code };
+        }
+      }
+      return null;
+    }
+
+    /**
+     * 把库存折成金。只认接口的 food / weapons / tickets / raw 四类（与页面分组一一对应），
+     * consumables 之类不参与：它们不是市场商品，没有可比价的行情。
+     */
+    function summarize(data) {
+      const groups = {};
+      const list = [];
+      let total = 0;
+      let units = 0;
+      let pricedQty = 0;
+      let unpricedQty = 0;
+      let unknownQty = 0;
+
+      Object.keys(GROUP_TITLE_BY_TYPE).forEach((type) => {
+        const rows = Array.isArray(data[type]) ? data[type] : [];
+        const group = {
+          type,
+          title: GROUP_TITLE_BY_TYPE[type],
+          stacks: 0,
+          units: 0,
+          total: 0,
+          lines: [],
+          unpriced: [],
+          unknown: []
+        };
+
+        rows.forEach((item) => {
+          const amount = Number(item && item.amount) || 0;
+          if (!(amount > 0)) return;
+          const name = String((item && item.name) || '');
+          const quality = Number(item && item.quality) || 0;
+
+          group.stacks += 1;
+          group.units += amount;
+          units += amount;
+
+          if (!name || !GOODS_META.has(name)) {
+            group.unknown.push({ name: name || '未知物品', quality, amount });
+            unknownQty += amount;
+            return;
+          }
+
+          const best = bestOf(name, quality);
+          if (!best) {
+            group.unpriced.push({ name, quality, amount });
+            unpricedQty += amount;
+            if (!missingLogged.has(name + '|' + quality)) {
+              missingLogged.add(name + '|' + quality);
+              log('仓库折金：没有该商品的全球行情', name + ' Q' + quality, '行情=' + goodsFeed.ready);
+            }
+            return;
+          }
+
+          const value = amount * best.gold;
+          group.total += value;
+          group.lines.push(
+            zhOf(name) +
+              (quality ? ' Q' + quality : '') +
+              ' ' +
+              amount +
+              ' 件 × ' +
+              fxGold(best.gold) +
+              ' 金/件（' +
+              best.country +
+              ' ' +
+              best.code +
+              '）= ' +
+              fxGold(value) +
+              ' 金'
+          );
+          total += value;
+          pricedQty += amount;
+        });
+
+        groups[type] = group;
+        if (group.stacks) list.push(group);
+      });
+
+      return { groups, list, total, units, pricedQty, unpricedQty, unknownQty };
+    }
+
+    /** 库存或行情变了才重算，别每次 DOM 变动都把整座仓库乘一遍。 */
+    function currentSum(data) {
+      if (!data) return null;
+      const key = invKey + '@' + (invEntry ? invEntry.at || 0 : 0);
+      if (sumCache && sumKey === key) return sumCache;
+      sumCache = summarize(data);
+      sumKey = key;
+      return sumCache;
+    }
+
+    /** 某一类里没算进总价的那些堆：缺同品质挂单 / 不是市场商品。 */
+    function notesOf(group) {
+      const notes = [];
+      const unpricedQty = group.unpriced.reduce((sum, item) => sum + item.amount, 0);
+      const unknownQty = group.unknown.reduce((sum, item) => sum + item.amount, 0);
+      if (unpricedQty > 0) {
+        notes.push(
+          '* 另有 ' +
+            unpricedQty +
+            ' 件没有同品质的全球挂单，未计入：' +
+            group.unpriced
+              .map(
+                (item) =>
+                  zhOf(item.name) + (item.quality ? ' Q' + item.quality : '') + ' ×' + item.amount
+              )
+              .join('、')
+        );
+      }
+      if (unknownQty > 0) {
+        notes.push(
+          '不在比价范围（不是市场商品）：' +
+            group.unknown.map((item) => item.name + ' ×' + item.amount).join('、')
+        );
+      }
+      return notes;
+    }
+
+    function noDataTitle() {
+      if (!goodsFeed.ready) {
+        return (
+          '还没有全球行情：打开插件面板「市场」页点一次「刷新行情」，' +
+          '或在设置里开启「商品市场自动加载比价数据」'
+        );
+      }
+      return '各国市场当前都没有这些物品的挂单，算不出全球最低采购价';
+    }
+
+    function stateTag() {
+      if (invError) return 'err';
+      if (!invEntry) return 'load';
+      return goodsFeed.ready ? 'r' : 'z';
+    }
+
+    function errText(err) {
+      const code = err && err.code;
+      if (code === 'NO_TOKEN') return '还没拿到游戏的登录凭据：刷新一下游戏页面，再打开仓库';
+      if (code === 'UNAUTHORIZED') return '凭据已失效：刷新游戏页面重新登录后再试';
+      if (code === 'TIMEOUT') return '读取仓库超时，重新打开仓库会自动重试';
+      if (code === 'HTTP') return '读取仓库失败（' + (err.message || 'HTTP') + '），重新打开仓库会自动重试';
+      return '读取仓库失败，重新打开仓库会自动重试';
+    }
+
+    /** 还没数的时候说明为什么：读取中 / 读取失败 / 没有行情。 */
+    function pendingReason() {
+      if (invError) return errText(invError);
+      if (!invEntry) return '正在读取仓库数据…';
+      return noDataTitle();
+    }
+
+    /** 徽标挂在「1 堆 · 129」后面、横线前面（同一行），不进游戏节点内部。 */
+    function ensureBadge(head, countEl) {
+      let badge = countEl.nextElementSibling;
+      if (badge && badge.hasAttribute(ATTR)) return badge;
+      badge = document.createElement('span');
+      badge.setAttribute(ATTR, '');
+      badge.style.cssText = BASE_STYLE;
+      countEl.insertAdjacentElement('afterend', badge);
+      return badge;
+    }
+
+    /**
+     * 内容没变就不动 DOM，免得自己触发的 MutationObserver 空转。
+     * 「价值」用浅灰、数值用金色，两段各是一个 span，颜色分开。
+     * partial 表示这一类里还有件数没算进总价（缺该品质的挂单），数值后补 `*`。
+     */
+    function paintBadge(badge, key, tone, title, total, partial) {
+      if (badge.getAttribute('data-key') === key) return;
+      badge.setAttribute('data-key', key);
+      badge.textContent = '';
+
+      const label = document.createElement('span');
+      label.textContent = total == null ? '价值 —' : '价值';
+      label.style.color = tone === 'muted' ? MUTED_COLOR : LABEL_COLOR;
+      if (total != null) label.style.marginRight = '2px';
+      badge.appendChild(label);
+
+      if (total == null) {
+        badge.title = title;
+        return;
+      }
+
+      const num = document.createElement('span');
+      num.textContent = fxGold(total) + (partial ? '*' : '');
+      num.style.color = GOLD_COLOR;
+      badge.appendChild(num);
+      badge.appendChild(document.createTextNode(' '));
+      badge.appendChild(buildGoldIcon(10));
+      badge.title = title;
+    }
+
+    function paintGroupBadge(group, value, live) {
+      const badge = ensureBadge(group.head, group.countEl);
+      live.add(badge);
+
+      const stacks = value ? value.stacks : 0;
+      const units = value ? value.units : 0;
+      const headText = group.title + ' 共 ' + stacks + ' 堆 · ' + units + ' 件';
+
+      if (!value || !value.lines.length) {
+        const notes = value ? notesOf(value) : [];
+        const reason =
+          value && value.unknown.length === value.stacks
+            ? '这些物品不是市场商品，没有可比价的行情'
+            : pendingReason();
+        paintBadge(
+          badge,
+          'none|' + group.title + '|' + (value ? stacks + 'x' + units : 'pending') + '|' + stateTag(),
+          'muted',
+          [headText].concat(notes).concat(reason).join('\n'),
+          null
+        );
+        return;
+      }
+
+      const notes = notesOf(value);
+      const key =
+        group.title + '|' + stacks + 'x' + units + '@' + value.lines.join(';') + '|' + value.total;
+      const title = [headText]
+        .concat(value.lines)
+        .concat(['合计 ' + fxGold(value.total) + ' 金'])
+        .concat(notes)
+        .concat(TAIL)
+        .join('\n');
+      paintBadge(badge, key, 'gold', title, value.total, notes.length > 0);
+    }
+
+    /** 仓库头部（实体选择 / 钱包 / 容量条）；`.storage-body` 是它下面的滚动区。 */
+    const storageHero = () => (document.body ? document.body.querySelector('.storage-hero') : null);
+
+    /** 容量块（「仓库容量」+ 进度条 + 图例）之后就是总计行的位置。 */
+    function totalBlock(root) {
+      const spans = root.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i += 1) {
+        const span = spans[i];
+        if (span.children.length) continue;
+        if ((span.textContent || '').trim() !== '仓库容量') continue;
+        const block = span.parentElement && span.parentElement.parentElement;
+        if (block) return block;
+      }
+      return null;
+    }
+
+    function ensureTotalRow(block) {
+      let row = block.nextElementSibling;
+      if (row && row.hasAttribute(TOTAL_ATTR)) return row;
+      row = document.createElement('div');
+      row.setAttribute(TOTAL_ATTR, '');
+      row.style.cssText = ROW_STYLE;
+      block.insertAdjacentElement('afterend', row);
+      return row;
+    }
+
+    function totalTitle(sum) {
+      const head = '仓库商品总价值：共 ' + sum.units + ' 件，已计价 ' + sum.pricedQty + ' 件';
+      const lines = sum.list.map(
+        (group) =>
+          group.title + ' ' + group.stacks + ' 堆 · ' + group.units + ' 件 = ' + fxGold(group.total) + ' 金'
+      );
+      const notes = [];
+      if (sum.unpricedQty > 0) {
+        notes.push('* 另有 ' + sum.unpricedQty + ' 件没有同品质的全球挂单，未计入');
+      }
+      if (sum.unknownQty > 0) {
+        notes.push('不在比价范围（不是市场商品）：' + sum.unknownQty + ' 件');
+      }
+      return [head]
+        .concat(lines)
+        .concat(['合计 ' + fxGold(sum.total) + ' 金'])
+        .concat(notes)
+        .concat(TAIL)
+        .join('\n');
+    }
+
+    function paintTotal(root, sum, live) {
+      // 容量条在 `.storage-hero` 里，不在滚动区 `.storage-body` 内
+      const block = totalBlock(storageHero() || (root.parentElement || root));
+      if (!block) return;
+      const row = ensureTotalRow(block);
+      live.add(row);
+
+      const key = sum
+        ? 'ok|' + sum.total + '|' + sum.units + '|' + sum.pricedQty + '|' + sum.unpricedQty + '|' + sum.unknownQty
+        : 'none|' + stateTag();
+      if (row.getAttribute('data-key') === key) return;
+      row.setAttribute('data-key', key);
+      row.textContent = '';
+
+      const label = document.createElement('span');
+      label.textContent = '仓库商品总价值';
+      label.style.color = sum && sum.pricedQty ? LABEL_COLOR : MUTED_COLOR;
+      row.appendChild(label);
+
+      if (!sum || !sum.pricedQty) {
+        const dash = document.createElement('span');
+        dash.textContent = '—';
+        dash.style.color = MUTED_COLOR;
+        row.appendChild(dash);
+        row.title = sum && !sum.units ? '仓库里目前没有物品' : pendingReason();
+        return;
+      }
+
+      const num = document.createElement('span');
+      num.textContent = '≈ ' + fxGold(sum.total) + (sum.unpricedQty || sum.unknownQty ? '*' : '');
+      num.style.color = GOLD_COLOR;
+      row.appendChild(num);
+      row.appendChild(document.createTextNode(' '));
+      row.appendChild(buildGoldIcon(11));
+      row.title = totalTitle(sum);
+    }
+
+    /** allowFetch=false 的那一轮（页面静止重扫）不请求库存，只按缓存重算。 */
+    function paintAll(allowFetch) {
+      if (!running || !document.body) return;
+      const live = new Set();
+      const liveTotal = new Set();
+      const root = storageBody();
+
+      if (root) {
+        const src = currentSource();
+        ensureInventory(src, allowFetch !== false);
+
+        const data =
+          invEntry && invEntry.value && typeof invEntry.value === 'object' ? invEntry.value : null;
+        const sum = currentSum(data);
+
+        readGroups(root).forEach((group) => {
+          const type = TYPE_BY_TITLE[group.title];
+          if (!type) return;
+          const value = sum ? sum.groups[type] : null;
+          // 接口里没有这一类的堆时不留占位（页面本来也不会有空分组）
+          if (sum && (!value || !value.stacks)) return;
+          paintGroupBadge(group, value, live);
+        });
+
+        paintTotal(root, sum, liveTotal);
+      }
+
+      // 分组被筛选掉 / 弹层关掉时留下的残留，只删自己的节点
+      document.body.querySelectorAll('[' + ATTR + ']').forEach((node) => {
+        if (!live.has(node)) node.remove();
+      });
+      document.body.querySelectorAll('[' + TOTAL_ATTR + ']').forEach((node) => {
+        if (!liveTotal.has(node)) node.remove();
+      });
+    }
+
+    function schedule(allowFetch) {
+      if (!running) return;
+      if (allowFetch === false) {
+        if (!timer) pendingNoFetch = true;
+      } else {
+        pendingNoFetch = false;
+      }
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = 0;
+        const fetch = !pendingNoFetch;
+        pendingNoFetch = false;
+        paintAll(fetch);
+      }, SCAN_DELAY);
+    }
+
+    /** 弹层刚打开时列表还在渲染，先密扫几次；只扫本地 DOM，不发请求。 */
+    function warmUp() {
+      if (!running) return;
+      paintAll(true);
+      clearInterval(warmTimer);
+      warmTries = 0;
+      if (!document.querySelector('[' + ATTR + ']')) {
+        warmTimer = setInterval(() => {
+          if (!running || warmTries >= WARMUP_TRIES) {
+            clearInterval(warmTimer);
+            warmTimer = 0;
+            return;
+          }
+          warmTries += 1;
+          paintAll(true);
+          if (warmTries >= WARMUP_TRIES) {
+            clearInterval(warmTimer);
+            warmTimer = 0;
+          }
+        }, WARMUP_GAP);
+      }
+    }
+
+    function start() {
+      if (running || !marketBadge.enabled || !booted || destroyed || !document.body) return;
+      running = true;
+      if (!idleTimer) {
+        idleTimer = setInterval(() => {
+          if (!running || document.visibilityState !== 'visible') return;
+          schedule(false);
+        }, IDLE_SCAN_MS);
+      }
+      // 面板「市场」页抓到新行情 / 汇率更新后立刻重算，都只是本地重绘
+      if (!offMarkets) {
+        offMarkets = goodsFeed.subscribe(() => {
+          sumCache = null;
+          sumKey = '';
+          if (running) schedule(false);
+        });
+      }
+      if (!offRates) {
+        offRates = apiCache.watch('/market/coin/get', () => {
+          sumCache = null;
+          sumKey = '';
+          if (running) schedule(false);
+        });
+      }
+      warmUp();
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(() => {
+          if (running) schedule();
+        });
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      }
+    }
+
+    function stop() {
+      running = false;
+      if (offMarkets) {
+        offMarkets();
+        offMarkets = null;
+      }
+      if (offRates) {
+        offRates();
+        offRates = null;
+      }
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      clearTimeout(timer);
+      clearInterval(idleTimer);
+      clearInterval(warmTimer);
+      timer = 0;
+      idleTimer = 0;
+      warmTimer = 0;
+      warmTries = 0;
+      pendingNoFetch = false;
+      // 只删自己加的徽标，游戏原有节点一个不动
+      document.querySelectorAll('[' + ATTR + ']').forEach((node) => node.remove());
+      document.querySelectorAll('[' + TOTAL_ATTR + ']').forEach((node) => node.remove());
+    }
+
+    /**
+     * 开关与路由走这里。仓库是弹层、能在任何页面用快捷键打开，所以不按路由判断，
+     * 靠 `.storage-body` 是否在场决定画不画；观察器常驻期间只做本地扫描。
+     */
+    function sync() {
+      if (!marketBadge.enabled || !booted || destroyed) {
+        stop();
+        return;
+      }
+      start();
+      schedule();
+    }
+
+    // 凭据晚到 / 换凭据：库存要按新凭据重拉（apiCache 里的旧条目已被 dropSessionCache 清掉）
+    apiClient.onAuth(() => {
+      if (!running) return;
+      invEntry = null;
+      invError = null;
+      invRetryAt = 0;
+      sumCache = null;
+      sumKey = '';
+      schedule();
+    });
+
+    route.subscribe(sync);
+    on(document, 'visibilitychange', () => {
+      if (running && document.visibilityState === 'visible') schedule();
+    });
+
+    return {
+      start,
+      stop,
+      sync
+    };
+  })();
+
   /* -------- 9.4b 市场跳转：把面板里点的那一行带到游戏市场页 -------- */
 
   /**
@@ -13165,10 +13838,11 @@
 
       on(badgeToggle, 'change', () => {
         marketBadge.setEnabled(badgeToggle.checked);
-        // 工作页 / 公司管理页折金跟随同一个开关
+        // 工作页 / 公司管理页 / 仓库折金跟随同一个开关
         workGold.sync();
         wageGold.sync();
         factoryValue.sync();
+        storageValue.sync();
         ctx.log('金价换算', badgeToggle.checked ? '开' : '关');
       });
 
@@ -13702,6 +14376,7 @@
       workGold.sync();
       wageGold.sync();
       factoryValue.sync();
+      storageValue.sync();
       // 整页跳进来时（SPA 没接住的那一档）地址里还带着商品 / 品质意图，补一次消费
       marketJump.start();
       // 「商品市场自动加载比价数据」开启时，启动就预抓一次行情（延迟几秒，先让游戏首屏跑完）
@@ -13733,6 +14408,7 @@
     workGold.stop();
     wageGold.stop();
     factoryValue.stop();
+    storageValue.stop();
     marketJump.destroy();
     route.destroy();
     fxFeed.cancel();
