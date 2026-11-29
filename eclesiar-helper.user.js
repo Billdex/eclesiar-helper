@@ -1017,8 +1017,10 @@
     color: #f0d9a4;
   }
 
+  /* 不要 flex-grow：置顶行的「玩家国籍 / 当前位置」要贴在国名后面，
+     由右侧的 .eh-fx-tail（margin-left:auto）把箭头顶到行尾 */
   .eh-fx-name {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
     display: flex;
     align-items: baseline;
@@ -1486,10 +1488,11 @@
     gap: 5px;
   }
 
+  /* 金价这一列顶到行右边缘（不再为箭头留列），箭头另外出格摆在右下角 */
   .eh-gd-row {
     position: relative;
     display: grid;
-    grid-template-columns: 18px minmax(0, 1fr) auto 24px;
+    grid-template-columns: 18px minmax(0, 1fr) auto;
     align-items: center;
     gap: 3px 7px;
     padding: 6px 9px;
@@ -1517,12 +1520,13 @@
 
   .eh-gd-row.is-idle { opacity: .62; }
 
+  /* 跳转箭头出格摆在右下角：不占列，金价才能靠右对齐；
+     24px 高的按钮底部只压到明细行那一带，碰不到上面的金价 */
   .eh-gd-row .eh-go {
-    grid-column: 4;
-    grid-row: 1;
-    align-self: center;
-    justify-self: end;
-    margin-left: 0;
+    position: absolute;
+    right: 4px;
+    bottom: 2px;
+    margin: 0;
   }
 
   .eh-gd-place {
@@ -1573,8 +1577,11 @@
 
   .eh-gd-row.is-best .eh-gd-gold b { color: #a7e0c4; }
 
+  /* 明细行右侧留出右下角箭头的位置，长文本不会钻到箭头底下；
+     上面的金价那一行不受影响，仍然顶到行右边缘 */
   .eh-gd-meta {
     grid-column: 1 / -1;
+    padding-right: 24px;
     font-size: 10px;
     line-height: 1.6;
     color: #7d8ba0;
@@ -2243,7 +2250,8 @@
     line-height: 1;
   }
 
-  .eh-job-subtitle .eh-tax-mark { padding: 0 4px; font-size: 9px; }
+  /* 「当前位置」贴在地理位置行（国家 / 地区）后面，与这行同样小一号 */
+  .eh-job-loc .eh-tax-mark { padding: 0 4px; font-size: 9px; }
 
   .eh-job-side {
     display: flex;
@@ -12138,6 +12146,7 @@
         title.appendChild(headline);
 
         // 副标题：产业类型（中文，仅此项高亮）· 职位数 · 技能要求
+        // 「当前位置」不放这里：它属于地理位置，跟着下面的地区行走
         const subtitle = document.createElement('div');
         subtitle.className = 'eh-job-subtitle';
         const appendSub = (node) => {
@@ -12163,12 +12172,6 @@
         skillEl.textContent = '技能 ≥ ' + row.skill;
         skillEl.title = '最低技能要求';
         appendSub(skillEl);
-        if (isHere) {
-          const markEl = document.createElement('span');
-          markEl.className = 'eh-tax-mark';
-          markEl.textContent = '当前位置';
-          appendSub(markEl);
-        }
         title.appendChild(subtitle);
         main.appendChild(title);
 
@@ -12217,7 +12220,7 @@
         ownerLine.appendChild(ownerEl);
         main.appendChild(ownerLine);
 
-        // 最后一行：地图标记 + 小国旗 + 国家（中英空格分隔）+ 地区
+        // 最后一行：地图标记 + 小国旗 + 国家（中英空格分隔）+ 地区（本国再加「当前位置」）
         const loc = document.createElement('div');
         loc.className = 'eh-job-loc';
         const pinEl = document.createElement('span');
@@ -12239,6 +12242,14 @@
         locText.textContent = [countryText, row.region].filter(Boolean).join(' · ');
         locText.title = locText.textContent;
         loc.appendChild(locText);
+        // 「当前位置」是地理位置的一部分，贴着国家 / 地区文字，不另起一行
+        if (isHere) {
+          const markEl = document.createElement('span');
+          markEl.className = 'eh-tax-mark';
+          markEl.textContent = '当前位置';
+          markEl.title = '你当前所在的国家';
+          loc.appendChild(markEl);
+        }
         main.appendChild(loc);
 
         // 右列：税后法币 → 折算金币 → 申请跳转
