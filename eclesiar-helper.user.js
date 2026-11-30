@@ -919,14 +919,16 @@
 
   .eh-fx-unit:hover { color: #cfc6b2; }
 
-  /* 全球汇率搜索：固定在「全球汇率」标题下方（只有列表滚），高度与其它页的搜索框一致 */
-  .eh-fx-search {
+  /* 全球汇率 / 各国市场搜索：固定在标题下方（只有列表滚），高度与其它页的搜索框一致 */
+  .eh-fx-search,
+  .eh-gd-search {
     display: flex;
     align-items: center;
     gap: 6px;
   }
 
-  .eh-fx-search .eh-input {
+  .eh-fx-search .eh-input,
+  .eh-gd-search .eh-input {
     flex: 1 1 auto;
     padding: 4px 9px;
     font-size: 11px;
@@ -1321,17 +1323,12 @@
 
   .eh-gd-quals {
     display: grid;
-    grid-template-columns: auto repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     align-items: center;
     gap: 5px;
   }
 
   .eh-gd-quals[hidden] { display: none; }
-
-  .eh-gd-quals > span {
-    font-size: 10px;
-    color: var(--eh-dim);
-  }
 
   .eh-gd-q {
     display: flex;
@@ -1395,7 +1392,8 @@
     background: rgba(255, 255, 255, .03);
   }
 
-  .eh-gd-mode {
+  .eh-gd-mode,
+  .eh-gd-price {
     padding: 1px 0;
     border: 1px solid transparent;
     border-radius: 6px;
@@ -1409,21 +1407,47 @@
     transition: background .16s, color .16s, border-color .16s;
   }
 
-  .eh-gd-mode:hover {
+  .eh-gd-mode:hover,
+  .eh-gd-price:hover {
     background: rgba(255, 255, 255, .05);
     color: #e7dfcd;
   }
 
-  .eh-gd-mode.is-on {
+  .eh-gd-mode.is-on,
+  .eh-gd-price.is-on {
     border-color: rgba(232, 205, 143, .45);
     background: rgba(201, 165, 74, .16);
     color: #f4e6c4;
   }
 
-  .eh-gd-mode:focus-visible {
+  .eh-gd-mode:focus-visible,
+  .eh-gd-price:focus-visible {
     outline: 1px solid rgba(232, 205, 143, .75);
     outline-offset: 1px;
   }
+
+  /* 销售计价方式（市场价 / 最优价）：只在「销售 + 成品」时出现，原料没有品质档 */
+  .eh-gd-prices {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .eh-gd-prices[hidden] { display: none; }
+
+  .eh-gd-prices-group {
+    display: grid;
+    flex: 1 1 auto;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px;
+    padding: 2px;
+    border: 1px solid var(--eh-line);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, .03);
+  }
+
+  .eh-gd-price { font-size: 10.5px; }
 
   /* 销售：只在税率 / 国籍读取异常时出现（正常态不重复「国籍 / 免进口税」，列表行内已有） */
   .eh-gd-own {
@@ -6459,6 +6483,30 @@
     return byItem;
   }
 
+  /**
+   * 品质加权后的「最优价」：同一件成品在该国市场的各品质挂单价 ÷ 品质，取最小的那个比值
+   * （「每 1 点品质值多少钱」最便宜的一档），再乘回目标品质，就是该品质的参考报价。
+   * 例：Q1 0.4 / Q2 0.9 / Q3 0.99 / Q4 1.2 / Q5 1.55 → 最小比值是 Q4 的 0.3，
+   * Q5 的最优价就是 0.3 × 5 = 1.5。同商品一档挂单都没有时返回 null。
+   * 返回 { price, unit, basis }：price 为目标品质的最优价，basis 是取值的那一档（用于悬浮说明）。
+   */
+  function goodsOptimalPrice(items, api, quality) {
+    if (!items || !(quality > 0)) return null;
+    let unit = Infinity;
+    let basis = null;
+    GOODS_QUALITIES.forEach((q) => {
+      const offer = items.get(api + '#' + q);
+      const price = offer ? Number(offer.price) : 0;
+      if (!(price > 0)) return;
+      const per = price / q;
+      if (per < unit) {
+        unit = per;
+        basis = { quality: q, price };
+      }
+    });
+    return basis ? { price: unit * quality, unit, basis } : null;
+  }
+
   /* -------- 9.3a 全球商品行情快照：面板与自动比价共用 -------- */
 
   /** 行情快照的有效期：与汇率一致（10 分钟）；自动模式据此决定什么时候重拉。 */
@@ -6905,8 +6953,14 @@
           <div class="eh-gd-picker">
             <div class="eh-gd-picks" data-role="products"></div>
             <div class="eh-gd-picks" data-role="materials"></div>
-            <div class="eh-gd-quals" data-role="quals" hidden>
-              <span>品质</span>
+            <div class="eh-gd-quals" data-role="quals" hidden></div>
+          </div>
+          <div class="eh-gd-prices" data-role="prices" hidden>
+            <div class="eh-gd-prices-group">
+              <button class="eh-gd-price" type="button" data-price="market"
+                      title="按该国市场当前的最低挂单价计算">按照市场价</button>
+              <button class="eh-gd-price" type="button" data-price="best"
+                      title="按同商品各品质挂单价 ÷ 品质 取最小的比值，再乘回所选品质">按照最优价</button>
             </div>
           </div>
           <div class="eh-gd-own" data-role="sellopts" hidden>
@@ -6919,6 +6973,11 @@
         </div>
         <div class="eh-stick-bar">
           <div class="eh-h3" data-role="listtitle">各国市场 · 黄金单价</div>
+          <div class="eh-gd-search">
+            <input class="eh-input" type="search" data-role="query"
+                   placeholder="搜索 国名（中 / 英）或法币代码" autocomplete="off" spellcheck="false"
+                   aria-label="搜索国家名或法币代码" />
+          </div>
         </div>
         <div class="eh-stick-scroll">
           <p class="eh-fx-legend" data-role="legend">
@@ -6955,6 +7014,9 @@
       const taxHintEl = pane.querySelector('[data-role="taxhint"]');
       const listTitleEl = pane.querySelector('[data-role="listtitle"]');
       const legendEl = pane.querySelector('[data-role="legend"]');
+      const queryEl = pane.querySelector('[data-role="query"]');
+      const pricesEl = pane.querySelector('[data-role="prices"]');
+      const priceBtns = new Map(); // 计价方式（market / best）→ 按钮
 
       const emptyEl = document.createElement('p');
       emptyEl.className = 'eh-empty';
@@ -6974,6 +7036,10 @@
 
       // 采购 = 花黄金买商品；销售 = 在各国市场卖出，扣税后换回黄金
       let mode = ctx.storage.get('mode', 'buy') === 'sell' ? 'sell' : 'buy';
+      // 销售计价：market = 该国当前最低挂单价；best = 各品质性价比反推的最优价（只对成品）
+      let pricing = ctx.storage.get('pricing', 'market') === 'best' ? 'best' : 'market';
+      /** 搜索关键词（原始输入，比较时才 trim / 小写）。 */
+      let query = '';
       // 玩家国籍：从 /account 的 nationality_id 读，只用于判断本国销售免进口税
       let myCountryId = 0;
       // 当前所在国家：只用来给列表里对应国家换一套配色，不置顶、不改排序、不参与计算
@@ -6992,6 +7058,9 @@
         '黄金单价 = 该国最低挂单价 × 用黄金换该国货币的最优价。';
       const SELL_LEGEND =
         '收入 = 该国最低挂单价 ×（100% − 增值税 − 进口税）× 用该国货币换黄金的最优价。';
+      const SELL_BEST_LEGEND =
+        '按最优价：同商品各品质挂单价 ÷ 品质 取最小比值，再乘回所选品质（如 Q4 的性价比最好，Q5 就按该比值 × 5）。' +
+        '收入 = 最优价 ×（100% − 增值税 − 进口税）× 用该国货币换黄金的最优价。';
 
       const syncTaxHint = () => {
         if (!alive || !taxHintEl) return;
@@ -7121,6 +7190,22 @@
           });
       };
 
+      /** 计价切换只在「销售 + 成品」时出现：原材料没有品质档，只有市场价一种口径。 */
+      const syncPricing = () => {
+        pricesEl.hidden = mode !== 'sell' || !isProductApi(pickedApi);
+        priceBtns.forEach((btn, key) => {
+          const active = key === pricing;
+          btn.classList.toggle('is-on', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      };
+
+      const syncLegend = () => {
+        if (mode !== 'sell') legendEl.textContent = BUY_LEGEND;
+        else if (pricing === 'best' && isProductApi(pickedApi)) legendEl.textContent = SELL_BEST_LEGEND;
+        else legendEl.textContent = SELL_LEGEND;
+      };
+
       const syncMode = () => {
         modesEl.querySelectorAll('.eh-gd-mode').forEach((btn) => {
           const active = btn.dataset.mode === mode;
@@ -7129,12 +7214,23 @@
         });
         sellOptsEl.hidden = mode !== 'sell';
         listTitleEl.textContent = mode === 'sell' ? SELL_TITLE : BUY_TITLE;
-        legendEl.textContent = mode === 'sell' ? SELL_LEGEND : BUY_LEGEND;
+        syncPricing();
+        syncLegend();
         if (mode === 'sell') {
           loadPlayer();
           loadTaxes();
         }
         syncTaxHint();
+      };
+
+      const setPricing = (next) => {
+        if (next !== 'market' && next !== 'best') return;
+        if (pricing === next) return;
+        pricing = next;
+        ctx.storage.set('pricing', pricing);
+        syncPricing();
+        render();
+        ctx.ui.reposition();
       };
 
       const setMode = (next) => {
@@ -7156,6 +7252,11 @@
 
       modesEl.querySelectorAll('.eh-gd-mode').forEach((btn) => {
         on(btn, 'click', () => setMode(btn.dataset.mode));
+      });
+
+      pricesEl.querySelectorAll('.eh-gd-price').forEach((btn) => {
+        priceBtns.set(btn.dataset.price, btn);
+        on(btn, 'click', () => setPricing(btn.dataset.price));
       });
 
       const pickBtns = new Map(); // api → 商品按钮
@@ -7244,6 +7345,9 @@
           btn.classList.toggle('is-on', active);
           btn.setAttribute('aria-pressed', active ? 'true' : 'false');
         });
+        // 原料没有品质档 → 不提供「最优价」，退回市场价口径（排序与取价都照市场价走）
+        syncPricing();
+        syncLegend();
       };
 
       const selectItem = (api, quality) => {
@@ -7405,11 +7509,21 @@
         const meta = document.createElement('span');
         meta.className = 'eh-gd-meta';
         const code = escapeHtml(row.entry.currency.code);
-        const priceText = goodsAmount(row.best.price);
-        const supplyText = goodsAmount(row.best.supply);
+        const priceText = goodsAmount(row.price);
+        const supplyText = row.best ? goodsAmount(row.best.supply) : '';
 
         if (row.channel === 'sell') {
+          // 最优价只写在悬浮说明里（列表行统一说「最优价」，不重复推导过程）
+          const quoteNote = row.quote
+            ? '最优价 = Q' + row.quote.basis.quality + ' ' + goodsAmount(row.quote.basis.price) +
+              ' ÷ ' + row.quote.basis.quality + ' × ' + pickedQuality + ' = ' +
+              priceText + ' ' + row.entry.currency.code + '/件' +
+              (row.marketPrice == null
+                ? '（该国当前没有 Q' + pickedQuality + ' 挂单）'
+                : '（Q' + pickedQuality + ' 当前最低挂单 ' + goodsAmount(row.marketPrice) + '）')
+            : '';
           meta.innerHTML =
+            (row.quote ? '最优价 ' : '') +
             `<b>${priceText}</b> ${code}/件 · 税后 <b>${goodsAmount(row.netPrice)}</b> ${code}` +
             (row.rate == null
               ? '<span class="eh-gd-tax">该国货币暂无换汇买单</span>'
@@ -7417,11 +7531,15 @@
                 ? '<span class="eh-gd-tax">税率未知，按 0 税估算</span>'
                 : '') +
             (row.depthShort ? '<span class="eh-gd-tax">换汇深度不足</span>' : '') +
+            (row.quote && row.marketPrice == null
+              ? '<span class="eh-gd-tax">该品质无挂单，按最优价推算</span>'
+              : '') +
             (row.exiled ? '<span class="eh-gd-exile-tag">流亡政府 · 无法抵达</span>' : '');
           meta.title =
             row.rate == null
               ? '缺少该国货币的买单挂单，销售所得无法换回黄金'
-              : priceText +
+              : (quoteNote ? quoteNote + ' · ' : '') +
+                priceText +
                 ' ' +
                 row.entry.currency.code +
                 '/件 ×（1 − ' +
@@ -7483,20 +7601,24 @@
       /** 用当前选中的商品重排列表：采购按黄金单价升序，销售按税后收入降序，缺汇率的排最后。 */
       const render = () => {
         if (!alive) return;
+        syncLegend();
         const entries = [];
         const selling = mode === 'sell';
+        // 最优价只对四种成品有效：原材料没有品质档，一律按市场最低挂单价
+        const bestPricing = selling && isProductApi(pickedApi) && pricing === 'best';
 
         goodsSnapshot.entries.forEach((entry) => {
-          const best = entry.items && entry.items.get(item.key);
-          if (!best) return;
+          const listed = entry.items && entry.items.get(item.key);
 
           if (!selling) {
+            if (!listed) return;
             const rate = fxFeed.rateFor(entry.currency.id);
-            const gold = rate ? best.price * rate : null;
+            const gold = rate ? listed.price * rate : null;
             entries.push({
               channel: 'buy',
               entry,
-              best,
+              best: listed,
+              price: listed.price,
               rate,
               gold,
               sortGold: gold,
@@ -7505,19 +7627,27 @@
             return;
           }
 
-          // 销售：先扣增值税 + 进口税（本国免进口税），再按「卖法币换黄金」的最优价折算
+          // 销售：市场价直接取该国当前最低挂单；最优价按各品质的性价比反推所选品质。
+          // 最优价只要求该国市场至少有一档同商品挂单，所选品质本身可以没有挂单。
+          const quote = bestPricing ? goodsOptimalPrice(entry.items, pickedApi, pickedQuality) : null;
+          const price = quote ? quote.price : listed ? listed.price : 0;
+          if (!(price > 0)) return;
+
+          // 先扣增值税 + 进口税（本国免进口税），再按「卖法币换黄金」的最优价折算
           const tax = fxFeed.taxFor(entry.id);
           const own = Boolean(myCountryId) && Number(entry.id) === myCountryId;
           const vat = tax ? tax.vat : 0;
           const importTax = tax ? (own ? 0 : tax.importTax) : 0;
           const keep = Math.max(0, 1 - (vat + importTax) / 100);
           const rate = fxFeed.sellRateFor(entry.currency.id);
-          const netPrice = best.price * keep;
+          const netPrice = price * keep;
           const capacity = rate ? fxFeed.sellCapacityFor(entry.currency.id) : 0;
           entries.push({
             channel: 'sell',
             entry,
-            best,
+            price,
+            marketPrice: listed ? listed.price : null,
+            quote,
             rate,
             vat,
             importTax,
@@ -7525,7 +7655,7 @@
             own,
             taxKnown: Boolean(tax),
             netPrice,
-            goldBefore: rate ? best.price * rate : null,
+            goldBefore: rate ? price * rate : null,
             gold: rate ? netPrice * rate : null,
             // 税率未知的行只做参考，不参与排名（否则 0 税会让它虚高）
             sortGold: tax && rate ? netPrice * rate : null,
@@ -7546,24 +7676,52 @@
         const active = entries.filter((row) => !row.exiled);
         const exiled = entries.filter((row) => row.exiled);
 
+        // 搜索只切显示：国名（中 / 英）与法币代码三路任一命中，不重新请求、不改排序。
+        // 排名（is-best）按过滤前的顺序算，筛掉第一名不会让第二名变成「最优」。
+        const keyword = query.trim().toLowerCase();
+        const matches = (row) => {
+          if (!keyword) return true;
+          if (String(row.entry.currency.code || '').toLowerCase().indexOf(keyword) !== -1) return true;
+          if (String(row.entry.name || '').toLowerCase().indexOf(keyword) !== -1) return true;
+          const locale = fxLocale(row.entry.currency.code);
+          return Boolean(locale && String(locale[0]).toLowerCase().indexOf(keyword) !== -1);
+        };
+
+        let shownCount = 0;
         listEl.textContent = '';
         listEl.appendChild(emptyEl);
-        active.forEach((row, index) => listEl.appendChild(buildRow(row, index)));
+        active.forEach((row, index) => {
+          if (!matches(row)) return;
+          shownCount += 1;
+          listEl.appendChild(buildRow(row, index));
+        });
 
+        let exiledShown = 0;
         exileListEl.textContent = '';
-        exiled.forEach((row, index) => exileListEl.appendChild(buildRow(row, index)));
-        exileEl.hidden = exiled.length === 0;
+        exiled.forEach((row, index) => {
+          if (!matches(row)) return;
+          exiledShown += 1;
+          exileListEl.appendChild(buildRow(row, index));
+        });
+        exileEl.hidden = exiledShown === 0;
 
-        if (goodsSnapshot.updatedAt) {
-          emptyEl.textContent = `所有市场都没有「${item.label}」的挂单。`;
-        } else {
-          emptyEl.textContent = '还没有市场行情，点「刷新行情」抓取一次。';
-        }
-        emptyEl.hidden = entries.length > 0 || goodsSnapshot.loading;
-        // 可抵达的国家全都没货、只剩流亡政府的存档报价时，主列表也要说一声
-        if (!goodsSnapshot.loading && !active.length && exiled.length) {
-          emptyEl.textContent = `所有可抵达的国家都没有「${item.label}」的挂单，只有流亡政府还留着报价。`;
-          emptyEl.hidden = false;
+        emptyEl.hidden = true;
+        if (!goodsSnapshot.loading) {
+          if (entries.length && !shownCount && !exiledShown) {
+            emptyEl.textContent = keyword
+              ? '没有匹配「' + query.trim() + '」的国家或货币。'
+              : `所有市场都没有「${item.label}」的挂单。`;
+            emptyEl.hidden = false;
+          } else if (!entries.length) {
+            emptyEl.textContent = goodsSnapshot.updatedAt
+              ? `所有市场都没有「${item.label}」的挂单。`
+              : '还没有市场行情，点「刷新行情」抓取一次。';
+            emptyEl.hidden = false;
+          } else if (!active.length && exiled.length) {
+            // 可抵达的国家全都没货、只剩流亡政府的存档报价时，主列表也要说一声
+            emptyEl.textContent = `所有可抵达的国家都没有「${item.label}」的挂单，只有流亡政府还留着报价。`;
+            emptyEl.hidden = false;
+          }
         }
       };
 
@@ -7584,6 +7742,19 @@
       };
 
       on(refreshBtn, 'click', () => load());
+
+      // 搜索只过滤本页已有的行情：不重新请求，也不改排序
+      on(queryEl, 'input', () => {
+        query = queryEl.value || '';
+        render();
+        ctx.ui.reposition();
+      });
+
+      // 面板在 Shadow DOM 内，游戏若在 document 上监听事件，拿到的 target 会被重定向成宿主元素，
+      // 很容易被当成「在页面里按键」；这里把输入框的按键拦在组件内部，避免打字误触游戏快捷键。
+      ['keydown', 'keypress', 'keyup'].forEach((type) => {
+        on(queryEl, type, (event) => event.stopPropagation());
+      });
 
       const off = fxFeed.subscribe((kind) => {
         if (!alive) return;
