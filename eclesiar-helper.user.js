@@ -6423,7 +6423,9 @@
   })();
 
   /**
-   * 一个市场里同一件商品可能有多档挂单，只留最便宜的一档。
+   * 一个市场里同一件商品可能有多档挂单，只留最便宜的一档；
+   * 与最低价**同价**的多条挂单（多个卖家挂同一个价）件数合并，「可买」是它们加起来的总件数，
+   * 不是其中第一条的件数。
    * 买家只付挂单价：进口税是境外卖家在成交后被扣的，不加到买方成本里
    * （所以这里也不看 import_tax）。
    */
@@ -6444,7 +6446,13 @@
       if (!(price > 0) || !(supply > 0)) return;
 
       const best = byItem.get(key);
-      if (!best || price < best.price) byItem.set(key, { price, supply });
+      if (!best || price < best.price) {
+        byItem.set(key, { price, supply });
+        return;
+      }
+      // 与最低价同价：件数相加、价格不变，别只留第一条的件数
+      // （同一份返回里的同价数字解析后必然相等，不需要容差）
+      if (price === best.price) best.supply += supply;
     });
     return byItem;
   }
