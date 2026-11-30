@@ -3376,6 +3376,8 @@
     usage: 60 * 1000,
     // 仓库库存（个人 / 国库 / 集团）：只在打开仓库时读一次，60 秒内切来切去不再请求
     inventory: 60 * 1000,
+    // 国家详情（只取国库钱包）：只在看别国的银行页时读一次，切来切去不再请求
+    countryWallet: 60 * 1000,
     page: Infinity
   };
   /** 普通失败后的重试冷却：错误不写缓存，只在这段时间内不再问同一个 key。 */
@@ -10410,7 +10412,7 @@
   /**
    * 仓库弹层（`/storage`、`/storage/country/{id}`、`/storage/holding/{id}`）两处标注：
    *  - 分类分组标题右侧「价值 XXXX ⬤」：该类的全部库存按「件数 × 该商品全球最低采购价」折算；
-   *  - 容量图例下面一行「仓库商品总价值 ≈ XXXX ⬤」：整座仓库（个人 / 国库 / 集团）合计。
+   *  - 容量图例下面一行「仓库商品价值 ≈ XXXX ⬤」：整座仓库（个人 / 国库 / 集团）合计。
    *
    * 库存走接口：个人 `GET /account/inventory`、国库 `GET /country/{id}/inventory`、
    * 集团 `GET /holding/{id}/inventory`。都只读、只存内存（`apiCache` 60 秒），不落盘、不打日志明细。
@@ -10450,13 +10452,13 @@
       'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",' +
       '"Microsoft YaHei",sans-serif;font-weight:600;line-height:1.2;letter-spacing:.01em;' +
       'margin-left:6px;font-size:11px;cursor:help;';
-    /** 总计行一行三项：总资产 / 仓库商品总价值 / 持有货币总价值；窄屏换行。 */
+    /** 总计行一行三项：总资产 / 仓库商品价值 / 持有货币价值；窄屏换行。 */
     const ROW_STYLE =
       'display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:11.5px;font-weight:600;' +
       'line-height:1.3;white-space:nowrap;';
     const FIGURE_STYLE =
       'display:inline-flex;align-items:center;gap:2px;white-space:nowrap;cursor:help;line-height:1.3;';
-    /** 「价值 / 仓库商品总价值」用偏冷的浅灰，跟后面的金色数字分开，免得糊成一片。 */
+    /** 「价值 / 仓库商品价值」用偏冷的浅灰，跟后面的金色数字分开，免得糊成一片。 */
     const LABEL_COLOR = '#93a1b5';
     const MUTED_COLOR = '#8a97a8';
     const GOLD_COLOR = '#e8b14a';
@@ -10471,6 +10473,7 @@
     let offMarkets = null;
     let offRates = null;
     let offWallet = null;
+    let offCountries = null;
     /** 这一轮重扫要不要去问接口：只有玩家动作（开弹层 / 切仓库）触发的才允许。 */
     let pendingNoFetch = false;
     /** 已在调试日志里报过「没有行情」的物品，避免每轮重扫刷屏。 */
@@ -10497,11 +10500,13 @@
     function currentSource() {
       const path = route.current.split(/[?#]/)[0];
       const country = /(^|\/)storage\/country\/(\d+)(\/|$)/.exec(path);
-      if (country) return { kind: 'country', key: '/country/' + country[2] + '/inventory' };
+      if (country) {
+        return { kind: 'country', id: Number(country[2]) || 0, key: '/country/' + country[2] + '/inventory' };
+      }
       const holding = /(^|\/)storage\/holding\/(\d+)(\/|$)/.exec(path);
-      if (holding) return { kind: 'holding', key: '/holding/' + holding[2] + '/inventory' };
-      if (/(^|\/)storage(\/|$)/.test(path)) return { kind: 'account', key: '/account/inventory' };
-      return storageBody() ? { kind: 'account', key: '/account/inventory' } : null;
+      if (holding) return { kind: 'holding', id: Number(holding[2]) || 0, key: '/holding/' + holding[2] + '/inventory' };
+      if (/(^|\/)storage(\/|$)/.test(path)) return { kind: 'account', id: 0, key: '/account/inventory' };
+      return storageBody() ? { kind: 'account', id: 0, key: '/account/inventory' } : null;
     }
 
     /**
@@ -10599,6 +10604,28 @@
     }
 
     /**
+     * 库存载荷里的某一类条目。个人 / 国库把分类数组直接放在根上；
+     * 集团（`/holding/{id}/inventory`）可能包一层，按常见容器名兜底，
+     * 也接受「id → 条目」的对象形态。都没有就是空。
+     */
+    function categoryRows(data, type) {
+      if (!data || typeof data !== 'object') return [];
+      const boxes = [data, data.items, data.inventory, data.stock];
+      for (let i = 0; i < boxes.length; i += 1) {
+        const box = boxes[i];
+        if (!box || typeof box !== 'object') continue;
+        const list = box[type];
+        if (Array.isArray(list)) return list;
+        if (list && typeof list === 'object') {
+          return Object.keys(list)
+            .map((key) => list[key])
+            .filter((item) => item && typeof item === 'object');
+        }
+      }
+      return [];
+    }
+
+    /**
      * 把库存折成金。只认接口的 food / weapons / tickets / raw 四类（与页面分组一一对应），
      * consumables 之类不参与：它们不是市场商品，没有可比价的行情。
      */
@@ -10612,7 +10639,7 @@
       let unknownQty = 0;
 
       Object.keys(GROUP_TITLE_BY_TYPE).forEach((type) => {
-        const rows = Array.isArray(data[type]) ? data[type] : [];
+        const rows = categoryRows(data, type);
         const group = {
           type,
           title: GROUP_TITLE_BY_TYPE[type],
@@ -10852,7 +10879,7 @@
     }
 
     function totalTitle(sum) {
-      const head = '仓库商品总价值：共 ' + sum.units + ' 件，已计价 ' + sum.pricedQty + ' 件';
+      const head = '仓库商品价值：共 ' + sum.units + ' 件，已计价 ' + sum.pricedQty + ' 件';
       const lines = sum.list.map(
         (group) =>
           group.title + ' ' + group.stacks + ' 堆 · ' + group.units + ' 件 = ' + fxGold(group.total) + ' 金'
@@ -10910,7 +10937,9 @@
 
     function moneyTitle(wallet) {
       const head =
-        '持有货币总价值：钱包内 ' +
+        '持有货币价值：' +
+        (wallet.label || '钱包') +
+        '内 ' +
         wallet.wallet.length +
         ' 种货币，已计价 ' +
         (wallet.wallet.length - wallet.pending.length) +
@@ -10930,11 +10959,13 @@
       const assets = (sum && sum.pricedQty ? sum.total : 0) + wallet.total;
       const notes = [];
       if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
-      if (!wallet.ready) notes.push('* 钱包余额还没读到，按 0 计入');
-      else if (wallet.pending.length) {
+      if (!wallet.ready) {
+        const name = wallet.label && wallet.label !== '钱包' ? wallet.label : '钱包余额';
+        notes.push('* ' + name + '还没读到，按 0 计入');
+      } else if (wallet.pending.length) {
         notes.push('* 另有 ' + wallet.pending.length + ' 种货币没有可用的换汇买单，未计入');
       }
-      return ['总资产 = 仓库商品总价值 + 持有货币总价值', '仓库商品：' + goods, '持有货币：' + money]
+      return ['总资产 = 仓库商品价值 + 持有货币价值', '仓库商品：' + goods, '持有货币：' + money]
         .concat(notes)
         .concat(['合计 ' + goldText(assets) + ' 金' + (notes.length ? '（有未计入项）' : '')])
         .join('\n');
@@ -10942,16 +10973,24 @@
 
     /**
      * 总计行三项：最左「总资产」（商品 + 货币，未加载的项按 0 计）、
-     * 中间沿用「仓库商品总价值」、右边「持有货币总价值」。
+     * 中间「仓库商品价值」、右边「持有货币价值」。
      */
-    function paintTotal(root, sum, live, allowFetch) {
+    function paintTotal(root, sum, live, allowFetch, src, data) {
       // 容量条在 `.storage-hero` 里，不在滚动区 `.storage-body` 内
       const block = totalBlock(storageHero() || (root.parentElement || root));
       if (!block) return;
       const row = ensureTotalRow(block);
       live.add(row);
 
-      const wallet = bankValue.walletSummary(allowFetch);
+      // 看国库 / 集团仓库（`/storage/country/{id}`、`/storage/holding/{id}`）时，
+      // 货币部分用库存接口自带的 `wallets`，玩家自己的钱包与这里无关；
+      // `wallets` 没值不一定没钱（也可能是没权限），一律按 0 计、不区分
+      const ownsWallet = Boolean(src && (src.kind === 'country' || src.kind === 'holding'));
+      const walletLabel = src && src.kind === 'holding' ? '集团钱包' : '国库钱包';
+      const inventoryWallets = data ? (Array.isArray(data.wallets) ? data.wallets : []) : null;
+      const wallet = ownsWallet
+        ? bankValue.inventoryWalletSummary(inventoryWallets, allowFetch, walletLabel)
+        : bankValue.walletSummary(allowFetch);
       const goodsTotal = sum && sum.pricedQty ? sum.total : 0;
       const goodsPartial = Boolean(sum && (sum.unpricedQty || sum.unknownQty));
       const moneyPartial = wallet.pending.length > 0;
@@ -10966,7 +11005,8 @@
         goodsPartial ? 1 : 0,
         wallet.ready ? 1 : 0,
         wallet.total,
-        wallet.pending.length
+        wallet.pending.length,
+        wallet.label || ''
       ].join('|');
       if (row.getAttribute('data-key') === key) return;
       row.setAttribute('data-key', key);
@@ -10981,14 +11021,18 @@
 
       row.appendChild(buildFigure('总资产', assets, assetsPartial, assetsTitle(sum, wallet)));
       row.appendChild(
-        buildFigure('仓库商品总价值', sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle)
+        buildFigure('仓库商品价值', sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle)
       );
       row.appendChild(
         buildFigure(
-          '持有货币总价值',
+          '持有货币价值',
           wallet.ready ? wallet.total : null,
           moneyPartial,
-          wallet.ready ? moneyTitle(wallet) : '钱包余额还没读到：等账号信息返回后会自动更新（按 0 计入总资产）'
+          wallet.ready
+            ? moneyTitle(wallet)
+            : ownsWallet
+              ? walletLabel + '还没读到：等库存返回后会自动更新（按 0 计入总资产）'
+              : '钱包余额还没读到：等账号信息返回后会自动更新（按 0 计入总资产）'
         )
       );
     }
@@ -11017,7 +11061,7 @@
           paintGroupBadge(group, value, live);
         });
 
-        paintTotal(root, sum, liveTotal, allowFetch !== false);
+        paintTotal(root, sum, liveTotal, allowFetch !== false, src, data);
       }
 
       // 分组被筛选掉 / 弹层关掉时留下的残留，只删自己的节点
@@ -11092,7 +11136,13 @@
           if (running) schedule(false);
         });
       }
-      // 钱包余额（getuser）晚到 / 交易后刷新：货币总价值与总资产跟着重算
+      // 货币清单到货后「代码 → id」才齐全：总计行的货币部分重算一次
+      if (!offCountries) {
+        offCountries = apiCache.watch('/countries/summary', () => {
+          if (running) schedule(false);
+        });
+      }
+      // 钱包余额（getuser）晚到 / 交易后刷新：货币价值与总资产跟着重算
       if (!offWallet) {
         offWallet = playerFeed.watch(() => {
           if (running) schedule(true);
@@ -11120,6 +11170,10 @@
       if (offWallet) {
         offWallet();
         offWallet = null;
+      }
+      if (offCountries) {
+        offCountries();
+        offCountries = null;
       }
       if (observer) {
         observer.disconnect();
@@ -11181,10 +11235,14 @@
    *  - 「货币清单」标题右侧「总价值 ≈ XXXX ⬤」：钱包里所有货币按「卖出换金」折算后相加；
    *  - 每张货币卡片金额右侧「≈ XXXX ⬤」：该币种单独折金。
    *
-   * 金额来自 `POST /account/getuser` 的 `wallet`（`playerFeed.wallet`，货币 id → 金额），
-   * 页面只用来定位插入点与币种代码；接口是原值，页面金额只在钱包晚到 / 缺项时兜底。
+   * 金额来源分两种：
+   *  - 自己的银行页（`/bank`）：`POST /account/getuser` 的 `wallet`（`playerFeed.wallet`，货币 id → 金额）；
+   *  - 看某个国家的银行页（`/country/{id}/bank`）：`GET /country/details/{id}` 的 `wallet`
+   *    （`[{ code, amount }]`）——页面上的余额是国库的，用玩家自己的钱包会算错。
+   * 页面只用来定位插入点与币种代码；接口是原值，页面金额只在接口晚到 / 缺项时兜底。
    * 汇率走 coinBook 的 BUY 方向（卖法币换黄金，吃别人的买单），与商品销售、税费折金同口径。
    * 金币卡按面值 1:1 计（它本身就是黄金），不查行情、不标徽标。
+   * 余额为 0 的货币（页面或钱包任一为 0）不标徽标、不进总值明细。
    */
   const bankValue = (() => {
     /** 卡片徽标、总值各带一个属性，扫描收尾时按它清残留。 */
@@ -11209,6 +11267,8 @@
     const MUTED_COLOR = '#8a97a8';
     const GOLD_COLOR = '#e8b14a';
     const TAIL = '按当前最优换汇买单（卖法币换黄金，未计手续费）折算，仅供参考';
+    /** 国家详情（`GET /country/details/{id}`）的缓存：只读它的 wallet，与仓库库存同一档 TTL。 */
+    const COUNTRY_OPTS = { ttl: 'countryWallet', namespace: 'country-wallet' };
     /** 标题所在的那一行是 uppercase + tracking，徽标要把这两项覆盖回正常。 */
     const TOTAL_STYLE =
       'display:inline-flex;align-items:center;gap:2px;flex:none;white-space:nowrap;' +
@@ -11228,6 +11288,9 @@
     let warmTries = 0;
     let offWallet = null;
     let offRates = null;
+    let offCountry = null;
+    /** 这一轮重扫要不要去问接口：只有玩家动作 / 数据变化的才允许。 */
+    let pendingFetch = false;
     /** 货币代码 → id；只有 `/countries/summary` 里有这份映射。 */
     let currencyMap = null;
     /** 货币 id → 代码，以及「哪些 id 是国家法币」：不在集合里的就是金币。 */
@@ -11241,6 +11304,63 @@
 
     /** 银行弹层本体：游戏自己的 `.bank-modal-body`，弹层关掉它就没了。 */
     const bankBody = () => (document.body ? document.body.querySelector('.bank-modal-body') : null);
+
+    /** 当前看的是哪个国家的银行（`/country/{id}/bank`）；自己的银行页返回 0。 */
+    function bankCountryId() {
+      const path = route.current.split(/[?#]/)[0];
+      const match = /(^|\/)country\/(\d+)\/bank(\/|$)/.exec(path);
+      return match ? Number(match[2]) || 0 : 0;
+    }
+
+    /**
+     * 国家详情里的钱包：`GET /country/details/{id}` → `data.wallet`（`[{ code, amount }]`）。
+     * 页面上的余额属于国库，和自己的 `getuser.wallet` 不是一回事，所以看国家时只用这一份。
+     * 返回 `{ ready, label, items }`；金币代码是 `GOLD`，货币 id 由国家清单反查（金币记 0）。
+     */
+    function countryWallet(countryId, allowFetch) {
+      const key = '/country/details/' + countryId;
+      if (!apiCache.fresh(key) && allowFetch !== false && apiClient.state === 'ok') {
+        // 缓存太旧 / 还没拉到就补一次；并发合并与失败冷却都在 apiCache 里
+        apiCache.ensure(key, () => apiClient.call(key, { object: true }), COUNTRY_OPTS).catch((err) => {
+          log('银行折金：国家详情读取失败', (err && err.code) || (err && err.message) || err);
+        });
+      }
+
+      const entry = apiCache.peek(key);
+      const data = entry && entry.value && typeof entry.value === 'object' ? entry.value : null;
+      const list = data && Array.isArray(data.wallet) ? data.wallet : null;
+      if (!list) return { ready: false, label: '国库钱包', items: [] };
+
+      const items = [];
+      list.forEach((item) => {
+        const code = String((item && item.code) || '').trim().toUpperCase();
+        const amount = Number(item && item.amount);
+        if (!code || !Number.isFinite(amount) || !(amount > 0)) return;
+        if (GOLD_RE.test(code)) {
+          items.push({ id: 0, code: '金币', amount, gold: true });
+          return;
+        }
+        items.push({ id: currencyIdOf(code), code, amount, gold: false });
+      });
+      return { ready: true, label: '国库钱包', items };
+    }
+
+    /**
+     * 银行页该算谁的钱包：`countryId` 有值就走国家详情（`/country/{id}/bank`），
+     * 否则走玩家自己的 `getuser.wallet`。仓库看国库不走这里——库存接口自带 `wallets`。
+     * 统一成 `{ id, code, amount, gold }`：`code` 为空表示货币清单还没到，金币固定 id 0。
+     */
+    function walletItems(allowFetch, countryId) {
+      if (countryId) return countryWallet(countryId, allowFetch);
+
+      const ids = currencyIds;
+      const items = playerFeed.wallet.map((item) => {
+        const gold = Boolean(ids && !ids.has(item.id));
+        const code = gold ? '金币' : (ids ? currencyCodeById.get(item.id) || '#' + item.id : '');
+        return { id: gold ? 0 : item.id, code, amount: item.amount, gold };
+      });
+      return { ready: Boolean(playerFeed.info), label: '钱包', items };
+    }
 
     /**
      * 标题行 = 含「货币清单」文本的那一行；货币网格 = 它的下一个兄弟（class 带 grid）。
@@ -11391,17 +11511,18 @@
     }
 
     /**
-     * 钱包项与卡片配对：先按货币 id（钱包项的 key 就是货币 id），
-     * 再按金额兜底（页面与接口是同一份数字，只是页面可能格式化）。
+     * 钱包项与卡片配对：先按货币 id（玩家钱包项的 key 就是货币 id），
+     * 再按币种代码（国家详情的钱包只给 code），最后按金额兜底
+     * （页面与接口是同一份数字，只是页面可能格式化）。
      * 一个钱包项只能配一张卡，避免同额货币被重复引用。
      */
     function bindWallet(cards, items) {
       const used = new Set();
       const take = (test) => {
         for (let i = 0; i < items.length; i += 1) {
-          if (used.has(items[i].id)) continue;
+          if (used.has(i)) continue;
           if (!test(items[i])) continue;
-          used.add(items[i].id);
+          used.add(i);
           return items[i];
         }
         return null;
@@ -11409,8 +11530,11 @@
 
       return cards.map((card) => {
         const id = card.isGold ? 0 : currencyIdOf(card.code);
+        const code = card.isGold ? '金币' : String(card.code || '').toUpperCase();
         const hit =
-          (id ? take((item) => item.id === id) : null) ||
+          (id ? take((item) => item.id === id && item.code === code) : null) ||
+          take((item) => item.code === code) ||
+          take((item) => item.id === id && Boolean(id)) ||
           take((item) => Math.abs(item.amount - card.amount) <= Math.max(1e-9, card.amount * 1e-9));
         return {
           card,
@@ -11421,14 +11545,13 @@
     }
 
     /**
-     * 钱包折金汇总（不碰 DOM）：银行页与仓库总计行共用。
-     * 金额来自 `playerFeed.wallet`；金币按面值 1:1，法币按「卖出换金」的最优买单。
+     * 钱包折金汇总（不碰 DOM）：仓库总计行的货币部分用（银行页的卡片 / 总值由 `paintAll` 自己汇总）。
+     * 金额来自 `walletItems`（玩家钱包 / 国家详情）或国库库存自带的 `wallets`；
+     * 金币按面值 1:1，法币按「卖出换金」的最优买单。
      * 清单 / 汇率还没拉到的币种不计入 total，列进 pending，调用方按 0 处理并标 `*`。
      * allowFetch=false（页面静止重扫）只读缓存，不发起请求。
      */
-    function walletSummary(allowFetch) {
-      const wallet = playerFeed.wallet;
-      const ready = Boolean(playerFeed.info);
+    function summarizeWallet(source, allowFetch) {
       const ids = currencyIds;
       const rows = [];
       const pending = [];
@@ -11437,32 +11560,24 @@
       let goldTotal = 0;
       let currencyTotal = 0;
 
-      if (!ids && allowFetch !== false) ensureCurrencyMap();
-      if (!ready && allowFetch !== false) {
-        playerFeed.ensure().then(
-          () => {
-            if (running) schedule();
-          },
-          () => {
-            /* 凭据没到就先按 0 计，等 onAuth 再补 */
-          }
-        );
-      }
+      source.items.forEach((item) => {
+        const code = item.code || '#' + item.id;
 
-      wallet.forEach((item) => {
-        const code = (currencyCodeById && currencyCodeById.get(item.id)) || '#' + item.id;
-
-        // 清单还没到：分不清金币与法币，先按未加载处理
-        if (!ids) {
+        // 玩家钱包只给货币 id：清单没到就分不清金币与法币，先按未加载处理
+        if (!item.gold && !item.code) {
           pending.push(code + '：货币清单还没拉到');
           return;
         }
-        // 不在任何国家的法币里 = 金币（它本身就是黄金）
-        if (!ids.has(item.id)) {
+        // 金币（它本身就是黄金；国家详情 / 国库库存直接标了 gold，不靠清单判定）
+        if (item.gold) {
           total += item.amount;
           goldTotal += item.amount;
           rows.push({ id: item.id, code: '金币', amount: item.amount, value: item.amount, kind: 'gold' });
           lines.push('金币 ' + fxGold(item.amount) + '（本身就是黄金，按面值 1:1）');
+          return;
+        }
+        if (!item.id) {
+          pending.push(code + '：' + (ids ? '没有识别到对应的货币' : '货币清单还没拉到'));
           return;
         }
 
@@ -11485,7 +11600,59 @@
         );
       });
 
-      return { ready, wallet, total, goldTotal, currencyTotal, pending, lines, rows };
+      return {
+        ready: source.ready,
+        label: source.label,
+        wallet: source.items,
+        total,
+        goldTotal,
+        currencyTotal,
+        pending,
+        lines,
+        rows
+      };
+    }
+
+    /** 玩家自己的钱包（`getuser` 的 `wallet`）：自己的银行页与个人 / 集团仓库用。 */
+    function walletSummary(allowFetch) {
+      if (!currencyIds && allowFetch !== false) ensureCurrencyMap();
+      if (!playerFeed.info && allowFetch !== false) {
+        playerFeed.ensure().then(
+          () => {
+            if (running) schedule();
+          },
+          () => {
+            /* 凭据没到就先按 0 计，等 onAuth 再补 */
+          }
+        );
+      }
+      return summarizeWallet(walletItems(allowFetch, 0), allowFetch);
+    }
+
+    /**
+     * 库存接口自带的钱包（国库 `GET /country/{id}/inventory`、
+     * 集团 `GET /holding/{id}/inventory` 的 `wallets`：`[{ currency_id, code, value }]`）。
+     * `wallets` 为 `null` 表示库存还没到，按未加载处理；
+     * 空数组表示「没有可展示的货币」——没权限也是这条，按 0 计，不区分。
+     */
+    function inventoryWalletSummary(wallets, allowFetch, label) {
+      const name = label || '库存钱包';
+      if (!Array.isArray(wallets)) {
+        return summarizeWallet({ ready: false, label: name, items: [] }, false);
+      }
+
+      const items = [];
+      wallets.forEach((item) => {
+        const code = String((item && item.code) || '').trim().toUpperCase();
+        const amount = Number(item && (item.value != null ? item.value : item.amount));
+        if (!code || !Number.isFinite(amount) || !(amount > 0)) return;
+        if (GOLD_RE.test(code)) {
+          items.push({ id: 0, code: '金币', amount, gold: true });
+          return;
+        }
+        items.push({ id: Number(item && item.currency_id) || 0, code, amount, gold: false });
+      });
+      return summarizeWallet({ ready: true, label: name, items }, allowFetch);
     }
 
     function ensureCardBadge(rowEl, amountEl) {
@@ -11552,7 +11719,7 @@
         .join('\n');
     }
 
-    function paintAll() {
+    function paintAll(allowFetch) {
       if (!running || !document.body) return;
       const live = new Set();
       const liveTotal = new Set();
@@ -11562,13 +11729,22 @@
         const view = readView(root);
         // 卡片还没渲染完（或钱包是空的）就先不留占位，等下一轮重扫
         if (view && view.cards.length) {
-          const rows = bindWallet(view.cards, playerFeed.wallet);
+          // 看国家（`/country/{id}/bank`）时用国家详情里的国库钱包，别拿玩家自己的余额
+          const rows = bindWallet(view.cards, walletItems(allowFetch, bankCountryId()).items);
           const missing = [];
           const lines = [];
           let total = 0;
           let priced = 0;
 
           rows.forEach((row) => {
+            // 余额为 0 的货币不折金、不标徽标（也不进悬浮明细）：0 × 汇率还是 0，
+            // 列出来只有一行噪声；页面与接口任一为 0 都不标，免得徽标贴在「0」旁边。
+            // 它按 0 计入总值，所以仍算「已折算」，总值不会因此退成「—」
+            if (!row.amount || !row.card.amount) {
+              priced += 1;
+              return;
+            }
+
             if (row.card.isGold) {
               total += row.amount;
               priced += 1;
@@ -11578,6 +11754,11 @@
 
             if (!row.id) {
               const code = row.card.code;
+              // 国家清单还没到：先别报「未识别」，等清单回来再认
+              if (!currencyIds) {
+                missing.push(code + '：货币清单还没拉到');
+                return;
+              }
               if (!unknownCodes.has(code)) {
                 unknownCodes.add(code);
                 log('银行折金：货币未识别', code, '国家清单=' + (currencyMap ? currencyMap.size : '未就绪'));
@@ -11586,7 +11767,7 @@
               return;
             }
 
-            const rate = rateOf(row.id);
+            const rate = rateOf(row.id, allowFetch);
             if (rate === undefined) {
               missing.push(row.card.code + '：换汇买单还没拉到');
               return;
@@ -11674,12 +11855,16 @@
       });
     }
 
-    function schedule() {
+    /** `allowFetch=false` 只给页面静止的重扫用：只重算本地 DOM，不发请求。 */
+    function schedule(allowFetch) {
       if (!running) return;
+      if (allowFetch !== false) pendingFetch = true;
       if (timer) return;
       timer = setTimeout(() => {
         timer = 0;
-        paintAll();
+        const fetch = pendingFetch;
+        pendingFetch = false;
+        paintAll(fetch);
       }, SCAN_DELAY);
     }
 
@@ -11708,7 +11893,8 @@
       if (!idleTimer) {
         idleTimer = setInterval(() => {
           if (!running || document.visibilityState !== 'visible') return;
-          schedule();
+          // 页面静止的重扫只重算本地 DOM：国家详情 / 换汇买单是否补拉交给玩家动作与 TTL
+          schedule(false);
         }, IDLE_SCAN_MS);
       }
       // 钱包来自 getuser：别的页面刷新过账号（交易后余额变了）就立刻重算
@@ -11722,6 +11908,16 @@
         offRates = apiCache.watch('/market/coin/get', () => {
           if (running) schedule();
         });
+      }
+      // 国家详情（看别国的银行 / 仓库时）晚到：到货后重画一次，不用玩家刷新
+      // key 形如 `/country/details/42`，不是 `?` 参数，前缀字符串匹配不到，得用谓词
+      if (!offCountry) {
+        offCountry = apiCache.watch(
+          (key) => typeof key === 'string' && key.indexOf('/country/details/') === 0,
+          () => {
+            if (running) schedule();
+          }
+        );
       }
       playerFeed.ensure().then(
         () => {
@@ -11750,6 +11946,10 @@
         offRates();
         offRates = null;
       }
+      if (offCountry) {
+        offCountry();
+        offCountry = null;
+      }
       if (observer) {
         observer.disconnect();
         observer = null;
@@ -11761,6 +11961,7 @@
       idleTimer = 0;
       warmTimer = 0;
       warmTries = 0;
+      pendingFetch = false;
       rateKick.clear();
       unknownCodes.clear();
       // 只删自己加的徽标，游戏原有节点一个不动
@@ -11799,8 +12000,10 @@
     });
 
     return {
-      /** 钱包折金汇总：银行页画卡片、仓库总计行算「持有货币总价值」都用它。 */
+      /** 玩家钱包折金汇总：仓库总计行（个人）算「持有货币价值」用。 */
       walletSummary,
+      /** 库存自带 `wallets` 的折金汇总：仓库看国库 / 集团时用，不再读国家详情或玩家钱包。 */
+      inventoryWalletSummary,
       start,
       stop,
       sync
