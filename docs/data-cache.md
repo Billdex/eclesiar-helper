@@ -183,6 +183,8 @@ profileFeed.reset();    // 清技能等级
 | 岗位页 | `API_TTL.jobPage` | 2 分钟 |
 | 账号 / 公开资料 | `API_TTL.account` / `profile` | 10 秒 |
 | 接口用量 | `API_TTL.usage` | 60 秒 |
+| 仓库库存（个人 / 国库 / 集团） | `API_TTL.inventory` | 60 秒 |
+| 货币市场挂单 `/market/coin/my` | `API_TTL.coinOrders` | 60 秒 |
 
 行情类统一 10 分钟、不做后台续期；`apiCache` 本身不起定时器。
 
