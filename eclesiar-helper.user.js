@@ -3402,6 +3402,8 @@
     inventory: 60 * 1000,
     // 货币市场里我（以及有权限的集团 / 国家）的未成交挂单：与库存同档，打开仓库时读一次
     coinOrders: 60 * 1000,
+    // 商品市场（交易所）里还没卖掉的全部卖单：一页一个 key，打开仓库时分页读一次
+    marketSells: 60 * 1000,
     // 国家详情（只取国库钱包）：只在看别国的银行页时读一次，切来切去不再请求
     countryWallet: 60 * 1000,
     page: Infinity
@@ -10623,15 +10625,28 @@
     /** 货币市场里「我 / 集团 / 国家」的未成交挂单；key 不带参数，一份响应里含所有有权限的实体。 */
     const ORDER_KEY = '/market/coin/my';
     const ORDER_OPTS = { ttl: 'coinOrders', namespace: 'coin-orders' };
+    /**
+     * 商品市场（交易所）的卖单：POST 表单（`type` / `page` / `limit`），一份响应里是**所有人**的挂单，
+     * 按 `owner` 筛当前实体。分页在响应根上（`has_more` / `page`），一页装不下就顺着翻，缓存按「页」记。
+     */
+    const SELL_PATH = '/market/get/sell';
+    const SELL_OPTS = { ttl: 'marketSells', namespace: 'market-sells' };
+    const SELL_PAGE_LIMIT = 100;
+    /** 单轮最多翻这么多页：挂单再多也不至于把查询额度打光。 */
+    const SELL_MAX_PAGES = 20;
     const BASE_STYLE =
       'display:inline-flex;align-items:center;gap:2px;flex:none;white-space:nowrap;' +
       'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",' +
       '"Microsoft YaHei",sans-serif;font-weight:600;line-height:1.2;letter-spacing:.01em;' +
       'margin-left:6px;font-size:11px;cursor:help;';
-    /** 总计行一行四项：总资产 / 仓库商品价值 / 持有货币价值 / 货币挂单价值；窄屏换行。 */
+    /**
+     * 总计区共三行：总资产 / 商品（仓库 + 商品市场订单）/ 货币（持有 + 货币挂单）。
+     * 外层是纵向容器，每行自己 flex 换行（窄屏时一行里的两项会折到下一行）。
+     */
     const ROW_STYLE =
-      'display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:11.5px;font-weight:600;' +
+      'display:flex;flex-direction:column;gap:3px;font-size:11.5px;font-weight:600;' +
       'line-height:1.3;white-space:nowrap;';
+    const LINE_STYLE = 'display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;';
     const FIGURE_STYLE =
       'display:inline-flex;align-items:center;gap:2px;white-space:nowrap;cursor:help;line-height:1.3;';
     /** 「价值 / 仓库商品价值」用偏冷的浅灰，跟后面的金色数字分开，免得糊成一片。 */
@@ -10669,6 +10684,17 @@
     let orderLoading = false;
     let orderError = null;
     let orderRetryAt = 0;
+    /**
+     * 商品市场卖单：一份列表里含所有人挂出去还没卖掉的货，`owner` 标归属。
+     * 分页拼成一份完整列表（`pages` 记读了几页），同样不分仓库实体，画的时候按当前页面筛。
+     */
+    let sellEntry = null;
+    let sellLoading = false;
+    let sellError = null;
+    let sellRetryAt = 0;
+    /** 商品市场卖单的折金结果缓存：卖单 / 行情 / 当前实体没变就不重算。 */
+    let sellSum = null;
+    let sellSumKey = '';
     /** summarize 结果缓存：库存条目或行情没变就不重算（DOM 变化可能很频繁）。 */
     let sumCache = null;
     let sumKey = '';
@@ -10706,6 +10732,8 @@
         invRetryAt = 0;
         sumCache = null;
         sumKey = '';
+        sellSum = null;
+        sellSumKey = '';
       }
 
       // 缓存里已有新鲜结果：直接拿来用（切回来时不用再请求）
@@ -10771,6 +10799,109 @@
           log('仓库挂单：货币市场挂单读取失败', (err && err.code) || (err && err.message) || err);
           // apiCache 自己也有冷却；这一层只为拦住页面静止重扫的失败链
           orderRetryAt = Date.now() + API_COOLDOWN;
+          schedule(true);
+        });
+    }
+
+    /**
+     * 还有没有下一页：接口给 `has_more` 就认它；没给就按 `total` 与每页条数算。
+     */
+    function sellHasNext(data, page, list) {
+      if (!list.length) return false;
+      if (data.has_more === true) return true;
+      if (data.has_more === false) return false;
+      const total = Number(data.total);
+      return Number.isFinite(total) && total > page * SELL_PAGE_LIMIT;
+    }
+
+    /** 某一页的缓存 key 与 loader：分页接口按「页」缓存，切仓库实体不用重拉。 */
+    function sellPageKey(page) {
+      return apiCache.key(SELL_PATH, { type: 'ALL', page: page, limit: SELL_PAGE_LIMIT });
+    }
+
+    /** 这个接口只认 POST 表单（GET 会 404 / 405），参数走 body，不做方法兜底。 */
+    function readSellPage(page) {
+      const key = sellPageKey(page);
+      const loader = () =>
+        apiClient.call(SELL_PATH, {
+          login: true,
+          form: { type: 'ALL', page: page, limit: SELL_PAGE_LIMIT },
+          object: true,
+          allowEmpty: true
+        });
+      return apiCache.ensure(key, loader, SELL_OPTS);
+    }
+
+    /** 只按已缓存的页拼一份（不发请求）；缺页就返回 null，交给允许请求的那一轮。 */
+    function gatherSellPages() {
+      const offers = [];
+      let oldest = 0;
+      for (let page = 1; page <= SELL_MAX_PAGES; page += 1) {
+        const key = sellPageKey(page);
+        if (!apiCache.fresh(key)) return null;
+        const entry = apiCache.peek(key);
+        const data = entry && entry.value && typeof entry.value === 'object' ? entry.value : null;
+        const list = data && Array.isArray(data.offers) ? data.offers : [];
+        list.forEach((offer) => offers.push(offer));
+        if (!oldest || (entry.at && entry.at < oldest)) oldest = entry.at || 0;
+        if (!sellHasNext(data, page, list)) return { at: oldest, offers, pages: page };
+      }
+      return { at: oldest, offers, pages: SELL_MAX_PAGES };
+    }
+
+    /**
+     * 读取商品市场（交易所）的卖单：公开列表、按页返回，一页装不下就顺着翻到 `has_more` 为假。
+     * 一份响应里是所有人的挂单，画的时候再按 `owner` 筛当前实体，所以缓存不分仓库实体。
+     * 中途某页失败就停在那里、保留已读到的部分（标 `partial`），别把整份结果丢掉。
+     */
+    function ensureSells(allowFetch) {
+      if (sellEntry && Date.now() - sellEntry.at < API_TTL.marketSells) return;
+
+      if (!allowFetch) {
+        // 页面静止重扫：只按「页」缓存拼一份，不去问接口
+        const cached = gatherSellPages();
+        if (cached) {
+          sellEntry = cached;
+          sellError = null;
+        }
+        return;
+      }
+      if (sellLoading || Date.now() < sellRetryAt) return;
+
+      sellLoading = true;
+      const offers = [];
+      let pages = 0;
+
+      const step = (page) => {
+        if (page > SELL_MAX_PAGES) return Promise.resolve();
+        return readSellPage(page).then((entry) => {
+          const data = entry && entry.value && typeof entry.value === 'object' ? entry.value : null;
+          const list = data && Array.isArray(data.offers) ? data.offers : [];
+          list.forEach((offer) => offers.push(offer));
+          pages = page;
+          return sellHasNext(data, page, list) ? step(page + 1) : null;
+        });
+      };
+
+      step(1)
+        .then(() => {
+          sellEntry = { at: Date.now(), offers, pages, partial: false };
+          sellSum = null;
+          sellSumKey = '';
+          sellError = null;
+          sellLoading = false;
+          schedule(true);
+        })
+        .catch((err) => {
+          sellLoading = false;
+          sellError = err;
+          // 已读到的页仍然可用：标 partial，说明里点名只读到第几页
+          sellEntry = pages > 0 ? { at: Date.now(), offers, pages, partial: true } : null;
+          sellSum = null;
+          sellSumKey = '';
+          log('仓库折金：商品市场卖单读取失败', (err && err.code) || (err && err.message) || err);
+          // apiCache 自己也有冷却；这一层只为拦住页面静止重扫的失败链
+          sellRetryAt = Date.now() + API_COOLDOWN;
           schedule(true);
         });
     }
@@ -10868,6 +10999,40 @@
       return { offers: count, amounts };
     }
 
+    /**
+     * 这笔商品市场卖单是不是当前页面的。商品卖单接口是公开列表（所有人的挂单），
+     * 只认 `owner`：个人仓库看 `owner.type=account` 且 id 等于账号 id，集团 / 国家看类型与路由 id。
+     * `country` 是挂在哪国市场，不参与归属判断。
+     */
+    function isOwnSell(offer, src, accountId) {
+      const owner = offer && offer.owner;
+      if (!owner || !src) return false;
+      const type = String(owner.type || '').toLowerCase();
+      const id = Number(owner.id) || 0;
+      if (!id) return false;
+      if (src.kind === 'account') return (!type || type === 'account') && Boolean(accountId) && id === accountId;
+      if (src.kind === 'holding') return type === 'holding' && Boolean(src.id) && id === src.id;
+      if (src.kind === 'country') return type === 'country' && Boolean(src.id) && id === src.id;
+      return false;
+    }
+
+    /**
+     * 当前页面实体在商品市场挂出去还没卖掉的卖单。
+     * 个人仓库拿不到账号 id 时分不清归属，先按未加载处理（null），别把别人的货算进来。
+     */
+    function ownSells(src) {
+      if (!sellEntry) return null;
+      const accountId = Number(playerFeed.accountId) || 0;
+      if (src && src.kind === 'account' && !accountId) return null;
+      const list = [];
+      (sellEntry.offers || []).forEach((offer) => {
+        if (!isOwnSell(offer, src, accountId)) return;
+        if (!(Number(offer && offer.supply) > 0)) return;
+        list.push(offer);
+      });
+      return list;
+    }
+
     function ownerLabel(src) {
       if (!src) return '当前页面';
       if (src.kind === 'holding') return '该集团';
@@ -10919,6 +11084,184 @@
         .concat(notes)
         .concat(['合计 ' + goldText(summary.total) + ' 金'])
         .concat([ORDER_TAIL])
+        .join('\n');
+    }
+
+    function sellErrText(err) {
+      const code = err && err.code;
+      if (code === 'NO_TOKEN') return '还没拿到游戏的登录凭据：刷新一下游戏页面，再打开仓库';
+      if (code === 'UNAUTHORIZED') return '凭据已失效：刷新游戏页面重新登录后再试';
+      if (code === 'TIMEOUT') return '读取商品市场卖单超时，重新打开仓库会自动重试';
+      return '读取商品市场卖单失败，重新打开仓库会自动重试';
+    }
+
+    /**
+     * 商品市场卖单折金：同一件商品同一档的几笔挂单先合并件数，再乘**全球最低采购价**
+     * （与仓库商品 / 面板「市场」页「采购」列同口径）。
+     * **不读挂单自己的 `value` / `market_best_price`**——那是卖家标的价，不代表这批货值多少。
+     */
+    function summarizeSells(list) {
+      const buckets = new Map();
+      let offers = 0;
+
+      (Array.isArray(list) ? list : []).forEach((offer) => {
+        const amount = Number(offer && offer.supply) || 0;
+        if (!(amount > 0)) return;
+        offers += 1;
+        const name = String((offer && offer.name) || '');
+        const quality = Number(offer && offer.quality) || 0;
+        const key = name + '#' + quality;
+        const bucket = buckets.get(key);
+        if (bucket) {
+          bucket.amount += amount;
+          bucket.offers += 1;
+          return;
+        }
+        buckets.set(key, { name, quality, amount, offers: 1 });
+      });
+
+      const rows = [];
+      const lines = [];
+      const unpriced = [];
+      const unknown = [];
+      let total = 0;
+      let units = 0;
+      let pricedQty = 0;
+      let unpricedQty = 0;
+      let unknownQty = 0;
+
+      buckets.forEach((bucket) => {
+        units += bucket.amount;
+        if (!bucket.name || !GOODS_META.has(bucket.name)) {
+          unknown.push({ name: bucket.name || '未知物品', quality: bucket.quality, amount: bucket.amount });
+          unknownQty += bucket.amount;
+          return;
+        }
+
+        const best = bestOf(bucket.name, bucket.quality);
+        if (!best) {
+          unpriced.push({ name: bucket.name, quality: bucket.quality, amount: bucket.amount });
+          unpricedQty += bucket.amount;
+          if (!missingLogged.has('sell|' + bucket.name + '|' + bucket.quality)) {
+            missingLogged.add('sell|' + bucket.name + '|' + bucket.quality);
+            log(
+              '仓库折金：商品市场卖单没有该商品的全球行情',
+              bucket.name + ' Q' + bucket.quality,
+              '行情=' + goodsFeed.ready
+            );
+          }
+          return;
+        }
+
+        const value = bucket.amount * best.gold;
+        total += value;
+        pricedQty += bucket.amount;
+        rows.push({ name: bucket.name, quality: bucket.quality, amount: bucket.amount, value, gold: best.gold });
+        lines.push(
+          zhOf(bucket.name) +
+            (bucket.quality ? ' Q' + bucket.quality : '') +
+            ' ' +
+            bucket.amount +
+            ' 件 × ' +
+            fxGold(best.gold) +
+            ' 金/件（' +
+            best.country +
+            ' ' +
+            best.code +
+            '）= ' +
+            fxGold(value) +
+            ' 金'
+        );
+      });
+
+      return {
+        offers,
+        units,
+        pricedQty,
+        unpricedQty,
+        unknownQty,
+        total,
+        rows,
+        lines,
+        unpriced,
+        unknown
+      };
+    }
+
+    /** 卖单或行情没变就不重算（DOM 变化可能很频繁）；切仓库实体也要重算，key 带实体。 */
+    function currentSellSum(src, list) {
+      if (!list || !sellEntry) {
+        sellSum = null;
+        sellSumKey = '';
+        return null;
+      }
+      const key =
+        (src ? src.key : '') +
+        '@' +
+        sellEntry.at +
+        '@' +
+        list.length +
+        '@' +
+        (sellEntry.partial ? 1 : 0);
+      if (sellSum && sellSumKey === key) return sellSum;
+      sellSum = summarizeSells(list);
+      sellSumKey = key;
+      return sellSum;
+    }
+
+    const SELL_TAIL =
+      '按各国市场最低卖单价（全球最低采购价）折算，与仓库商品 / 面板「市场」页的「采购」列同口径；' +
+      '不按挂单自己标的价（那个价不一定能卖掉）；只统计当前页面所属账号 / 集团 / 国家挂出去还没成交的卖单';
+
+    function sellLabel(list) {
+      return (Array.isArray(list) ? list : [])
+        .map((item) => zhOf(item.name) + (item.quality ? ' Q' + item.quality : '') + ' ×' + item.amount)
+        .join('、');
+    }
+
+    /** 商品市场订单的悬浮说明：逐件列明件数 × 全球最低采购价。 */
+    function sellTitle(src, list, summary) {
+      const owner = ownerLabel(src);
+      if (!list || !summary) {
+        const reason = sellError
+          ? sellErrText(sellError)
+          : src && src.kind === 'account' && !playerFeed.accountId
+            ? '账号信息还没读到，暂时分不清哪些卖单属于你'
+            : '正在读取商品市场卖单…';
+        return owner + '在商品市场挂出去还没卖掉的货还没读到：' + reason + '（按 0 计入总资产）';
+      }
+      if (!list.length) {
+        return owner + '在商品市场没有挂出去还没卖掉的货（按 0 计入总资产）';
+      }
+
+      const notes = [];
+      if (summary.unpricedQty > 0) {
+        notes.push('* 另有 ' + summary.unpricedQty + ' 件没有同品质的全球挂单，未计入：' + sellLabel(summary.unpriced));
+      }
+      if (summary.unknownQty > 0) {
+        notes.push(
+          '不在比价范围（不是市场商品）：' +
+            summary.unknown.map((item) => item.name + ' ×' + item.amount).join('、')
+        );
+      }
+      if (sellEntry && sellEntry.partial) {
+        notes.push('* 列表只读到第 ' + sellEntry.pages + ' 页，后面的卖单还没算进来');
+      }
+
+      return [
+        owner +
+          '在商品市场有 ' +
+          summary.offers +
+          ' 笔未成交卖单，共 ' +
+          summary.units +
+          ' 件，已计价 ' +
+          summary.pricedQty +
+          ' 件'
+      ]
+        .concat(summary.lines)
+        .concat(['合计 ' + goldText(summary.total) + ' 金'])
+        .concat(notes)
+        .concat([SELL_TAIL])
         .join('\n');
     }
 
@@ -11321,14 +11664,23 @@
     }
 
     /** 未加载的项按 0 计入总资产，说明里点名，别让数字看着像已经算全了。 */
-    function assetsTitle(sum, wallet, orders) {
+    function assetsTitle(sum, wallet, orders, sells) {
       const goods = sum && sum.pricedQty ? goldText(sum.total) + ' 金' : '还没读到（按 0 计）';
+      const listed = sells ? goldText(sells.total) + ' 金' : '还没读到（按 0 计）';
       const money = wallet.ready ? goldText(wallet.total) + ' 金' : '还没读到（按 0 计）';
       const market = orders ? goldText(orders.total) + ' 金' : '还没读到（按 0 计）';
       const assets =
-        (sum && sum.pricedQty ? sum.total : 0) + wallet.total + (orders ? orders.total : 0);
+        (sum && sum.pricedQty ? sum.total : 0) +
+        (sells ? sells.total : 0) +
+        wallet.total +
+        (orders ? orders.total : 0);
       const notes = [];
       if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
+      if (!sells) {
+        notes.push('* 商品市场卖单还没读到，按 0 计入');
+      } else if (sells.unpricedQty || sells.unknownQty) {
+        notes.push('* 另有 ' + (sells.unpricedQty + sells.unknownQty) + ' 件挂单商品没有可比的全球挂单价，未计入');
+      }
       if (!wallet.ready) {
         const name = wallet.label && wallet.label !== '钱包' ? wallet.label : '钱包余额';
         notes.push('* ' + name + '还没读到，按 0 计入');
@@ -11341,8 +11693,9 @@
         notes.push('* 另有 ' + orders.pending.length + ' 种挂单货币没有可用的换汇买单，未计入');
       }
       return [
-        '总资产 = 仓库商品价值 + 持有货币价值 + 货币挂单价值',
+        '总资产 = 仓库商品价值 + 商品市场订单 + 持有货币价值 + 货币挂单价值',
         '仓库商品：' + goods,
+        '商品市场订单：' + listed,
         '持有货币：' + money,
         '货币挂单：' + market
       ]
@@ -11352,8 +11705,8 @@
     }
 
     /**
-     * 总计行四项：最左「总资产」（商品 + 持有货币 + 货币市场挂单，未加载的项按 0 计）、
-     * 「仓库商品价值」、「持有货币价值」、「货币挂单价值」。
+     * 总计行：最左「总资产」（仓库商品 + 商品市场订单 + 持有货币 + 货币市场挂单，未加载的项按 0 计）、
+     * 「仓库商品价值」、「商品市场订单」、「持有货币价值」、「货币挂单价值」。
      */
     function paintTotal(root, sum, live, allowFetch, src, data) {
       // 容量条在 `.storage-hero` 里，不在滚动区 `.storage-body` 内
@@ -11382,13 +11735,28 @@
           )
         : null;
 
+      // 商品市场订单：只算当前页面所属账号 / 集团 / 国家挂出去还没卖掉的货，
+      // 价值按「件数 × 全球最低采购价」重算，不读挂单自己的报价
+      const sellList = ownSells(src);
+      const sells = currentSellSum(src, sellList);
+
       const goodsTotal = sum && sum.pricedQty ? sum.total : 0;
       const goodsPartial = Boolean(sum && (sum.unpricedQty || sum.unknownQty));
+      const sellsPartial = Boolean(
+        sells && (sells.unpricedQty || sells.unknownQty || (sellEntry && sellEntry.partial))
+      );
       const moneyPartial = wallet.pending.length > 0;
       const ordersPartial = Boolean(orders && orders.pending.length);
-      const assets = goodsTotal + wallet.total + (orders ? orders.total : 0);
+      const assets = goodsTotal + (sells ? sells.total : 0) + wallet.total + (orders ? orders.total : 0);
       const assetsPartial =
-        goodsPartial || moneyPartial || ordersPartial || !sum || !wallet.ready || !orders;
+        goodsPartial ||
+        sellsPartial ||
+        moneyPartial ||
+        ordersPartial ||
+        !sum ||
+        !sells ||
+        !wallet.ready ||
+        !orders;
 
       const key = [
         'ok',
@@ -11396,6 +11764,10 @@
         assetsPartial ? 1 : 0,
         sum ? sum.total + 'x' + sum.units + 'x' + sum.pricedQty : 'pending',
         goodsPartial ? 1 : 0,
+        sells ? 1 : 0,
+        sells ? sells.total : 0,
+        sells ? sells.units + 'x' + sells.pricedQty : 'pending',
+        sellsPartial ? 1 : 0,
         wallet.ready ? 1 : 0,
         wallet.total,
         wallet.pending.length,
@@ -11416,24 +11788,42 @@
             ? '仓库里目前没有物品'
             : pendingReason();
 
-      row.appendChild(buildFigure('总资产', assets, assetsPartial, assetsTitle(sum, wallet, orders)));
+      // 三行：总资产 / 商品（仓库 + 商品市场订单）/ 货币（持有 + 货币挂单）
+      const lineOf = (figures) => {
+        const line = document.createElement('div');
+        line.style.cssText = LINE_STYLE;
+        figures.forEach((figure) => line.appendChild(figure));
+        return line;
+      };
+
       row.appendChild(
-        buildFigure('仓库商品价值', sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle)
+        lineOf([buildFigure('总资产', assets, assetsPartial, assetsTitle(sum, wallet, orders, sells))])
       );
       row.appendChild(
-        buildFigure(
-          '持有货币价值',
-          wallet.ready ? wallet.total : null,
-          moneyPartial,
-          wallet.ready
-            ? moneyTitle(wallet)
-            : ownsWallet
-              ? walletLabel + '还没读到：等库存返回后会自动更新（按 0 计入总资产）'
-              : '钱包余额还没读到：等账号信息返回后会自动更新（按 0 计入总资产）'
-        )
+        lineOf([
+          buildFigure('仓库商品价值', sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle),
+          buildFigure('商品市场订单', sells ? sells.total : null, sellsPartial, sellTitle(src, sellList, sells))
+        ])
       );
       row.appendChild(
-        buildFigure('货币挂单价值', orders ? orders.total : null, ordersPartial, orderTitle(src, own, orders))
+        lineOf([
+          buildFigure(
+            '持有货币价值',
+            wallet.ready ? wallet.total : null,
+            moneyPartial,
+            wallet.ready
+              ? moneyTitle(wallet)
+              : ownsWallet
+                ? walletLabel + '还没读到：等库存返回后会自动更新（按 0 计入总资产）'
+                : '钱包余额还没读到：等账号信息返回后会自动更新（按 0 计入总资产）'
+          ),
+          buildFigure(
+            '货币挂单价值',
+            orders ? orders.total : null,
+            ordersPartial,
+            orderTitle(src, own, orders)
+          )
+        ])
       );
     }
 
@@ -11448,6 +11838,7 @@
         const src = currentSource();
         ensureInventory(src, allowFetch !== false);
         ensureOrders(allowFetch !== false);
+        ensureSells(allowFetch !== false);
 
         const data =
           invEntry && invEntry.value && typeof invEntry.value === 'object' ? invEntry.value : null;
@@ -11527,6 +11918,8 @@
         offMarkets = goodsFeed.subscribe(() => {
           sumCache = null;
           sumKey = '';
+          sellSum = null;
+          sellSumKey = '';
           if (running) schedule(false);
         });
       }
@@ -11534,6 +11927,8 @@
         offRates = apiCache.watch('/market/coin/get', () => {
           sumCache = null;
           sumKey = '';
+          sellSum = null;
+          sellSumKey = '';
           if (running) schedule(false);
         });
       }
@@ -11606,7 +12001,7 @@
       schedule();
     }
 
-    // 凭据晚到 / 换凭据：库存与货币挂单都要按新凭据重拉
+    // 凭据晚到 / 换凭据：库存、货币挂单与商品卖单都要按新凭据重拉
     //（apiCache 里的旧条目已被 dropSessionCache 清掉）
     apiClient.onAuth(() => {
       if (!running) return;
@@ -11616,8 +12011,13 @@
       orderEntry = null;
       orderError = null;
       orderRetryAt = 0;
+      sellEntry = null;
+      sellError = null;
+      sellRetryAt = 0;
       sumCache = null;
       sumKey = '';
+      sellSum = null;
+      sellSumKey = '';
       schedule();
     });
 
