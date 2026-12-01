@@ -3406,6 +3406,8 @@
     marketSells: 60 * 1000,
     // 国家详情（只取国库钱包）：只在看别国的银行页时读一次，切来切去不再请求
     countryWallet: 60 * 1000,
+    // 拥有的公司清单（个人 / 集团）：只在打开仓库时读一次，买卖公司之后 1 分钟内切换也会复用
+    companies: 60 * 1000,
     page: Infinity
   };
   /** 普通失败后的重试冷却：错误不写缓存，只在这段时间内不再问同一个 key。 */
@@ -10582,17 +10584,38 @@
     };
   })();
 
+  /**
+   * 公司 / 产业类型：接口给英文，这里按游戏里的中文名对照；未知类型照原样显示。
+   * 「工商 · 工作」的列表与仓库「公司建筑价值」共用这一份，别各写一张表。
+   */
+  const COMPANY_TYPE_ZH = {
+    'Aerial Weapon Factory': '空战武器工厂',
+    'Airlines Company': '航空公司',
+    Farm: '农场',
+    'Food Factory': '食品工厂',
+    'Iron Mine': '铁矿',
+    'Oil Well': '油井',
+    'Titanium Mine': '钛矿',
+    'Weapons Factory': '武器工厂'
+  };
+
   /* -------- 9.4a3 仓库物品价值：分类徽标 + 总计 -------- */
 
   /**
    * 仓库弹层（`/storage`、`/storage/country/{id}`、`/storage/holding/{id}`）两处标注：
    *  - 分类分组标题右侧「价值 XXXX ⬤」：该类的全部库存按「件数 × 该商品全球最低采购价」折算；
-   *  - 容量图例下面一行「仓库商品价值 ≈ XXXX ⬤」：整座仓库（个人 / 国库 / 集团）合计。
+   *  - 容量图例下面一组总计：「总资产」+「仓库商品价值 / 商品市场订单」+「持有货币价值 / 货币挂单价值」
+   *    +「公司建筑价值」，整座仓库（个人 / 国库 / 集团）合计。
    *
    * 库存走接口：个人 `GET /account/inventory`、国库 `GET /country/{id}/inventory`、
    * 集团 `GET /holding/{id}/inventory`。都只读、只存内存（`apiCache` 60 秒），不落盘、不打日志明细。
    * 单价仍只读 `goodsFeed` 已有的行情（面板「市场」页抓过或开了自动比价才有），本模块不抓行情。
    * 页面只用来定位插入点与分类分组；数量以接口为准，所以筛选 / 搜索不会改变价值。
+   *
+   * 「公司建筑价值」是唯一不看行情的一项：建筑只按品质定价（Q1–Q5 = 10 / 20 / 60 / 170 / 370 金、
+   * 所有产业同价），公司清单走三个接口——个人 `GET /jobs/companies/fragment/mine`（`type.quality`）、
+   * 集团 `GET /holding/details/{id}`、国库 `GET /country/details/{id}`（后两者直接 `quality`，
+   * 国家详情与银行页共用同一份缓存）。
    */
   const storageValue = (() => {
     /** 分组徽标、总计行各带一个属性，扫描收尾时按它清残留。 */
@@ -10634,6 +10657,14 @@
     const SELL_PAGE_LIMIT = 100;
     /** 单轮最多翻这么多页：挂单再多也不至于把查询额度打光。 */
     const SELL_MAX_PAGES = 20;
+    /** 玩家自己名下的公司：`GET /jobs/companies/fragment/mine` → `data.companies[].type.quality`。 */
+    const MINE_PATH = '/jobs/companies/fragment/mine';
+    const COMPANY_OPTS = { ttl: 'companies', namespace: 'companies' };
+    /**
+     * 建筑价值只看品质：Q1–Q5 依次 10 / 20 / 60 / 170 / 370 金，
+     * 所有产业类型同价（游戏里造价的差别只在品质上）。
+     */
+    const BUILDING_GOLD = [10, 20, 60, 170, 370];
     const BASE_STYLE =
       'display:inline-flex;align-items:center;gap:2px;flex:none;white-space:nowrap;' +
       'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",' +
@@ -10665,6 +10696,7 @@
     let offRates = null;
     let offWallet = null;
     let offCountries = null;
+    let offCompanies = null;
     /** 这一轮重扫要不要去问接口：只有玩家动作（开弹层 / 切仓库）触发的才允许。 */
     let pendingNoFetch = false;
     /** 已在调试日志里报过「没有行情」的物品，避免每轮重扫刷屏。 */
@@ -10695,6 +10727,14 @@
     /** 商品市场卖单的折金结果缓存：卖单 / 行情 / 当前实体没变就不重算。 */
     let sellSum = null;
     let sellSumKey = '';
+    /** 拥有的公司（建筑）：三个实体各读一个接口，切换仓库就整份作废。 */
+    let companyKey = '';
+    let companyLoading = false;
+    let companyError = null;
+    let companyRetryAt = 0;
+    /** 公司建筑价值的结果缓存：公司清单没变就不重算。 */
+    let companySum = null;
+    let companySumKey = '';
     /** summarize 结果缓存：库存条目或行情没变就不重算（DOM 变化可能很频繁）。 */
     let sumCache = null;
     let sumKey = '';
@@ -10904,6 +10944,188 @@
           sellRetryAt = Date.now() + API_COOLDOWN;
           schedule(true);
         });
+    }
+
+    /**
+     * 当前页面实体的公司清单在哪个接口：
+     *  - 个人仓库：`GET /jobs/companies/fragment/mine`（账号自己名下的公司，`type.quality`）；
+     *  - 集团仓库：`GET /holding/details/{id}` 的 `companies`（`quality`）；
+     *  - 国库：`GET /country/details/{id}` 的 `companies`（与银行页共用同一份缓存）。
+     */
+    function companySource(src) {
+      if (!src) return null;
+      if (src.kind === 'holding') {
+        return src.id ? { key: '/holding/details/' + src.id } : null;
+      }
+      if (src.kind === 'country') {
+        return src.id ? { key: '/country/details/' + src.id, country: src.id } : null;
+      }
+      return { key: MINE_PATH };
+    }
+
+    /**
+     * 读取拥有的公司清单。命中 60 秒缓存就不发请求；失败 60 秒内不再重试。
+     * allowFetch=false 的那一轮（页面静止重扫）只按缓存画，不主动发请求。
+     */
+    function ensureCompanies(src, allowFetch) {
+      const source = companySource(src);
+      if (!source || !source.key) return;
+      if (companyKey !== source.key) {
+        companyKey = source.key;
+        companyError = null;
+        companyRetryAt = 0;
+        companySum = null;
+        companySumKey = '';
+      }
+
+      if (source.country) {
+        // 国家详情与银行页是同一份缓存：没到 / 过期才补拉，页面静止重扫只读缓存
+        bankValue.countrySnapshot(source.country, allowFetch !== false);
+        return;
+      }
+
+      if (apiCache.fresh(source.key)) return;
+      if (allowFetch === false) return;
+      if (companyLoading || Date.now() < companyRetryAt) return;
+
+      companyLoading = true;
+      apiCache
+        .ensure(source.key, () => apiClient.call(source.key, { object: true }), COMPANY_OPTS)
+        .then(() => {
+          // 先解锁再判 key：期间切了仓库也不能把这个实体一直卡在「读取中」
+          companyLoading = false;
+          if (companyKey === source.key) companyError = null;
+          schedule(true);
+        })
+        .catch((err) => {
+          companyLoading = false;
+          // apiCache 自己也有冷却；这一层只为拦住页面静止重扫的失败链
+          companyRetryAt = Date.now() + API_COOLDOWN;
+          if (companyKey !== source.key) {
+            schedule(true);
+            return;
+          }
+          companyError = err;
+          log('仓库折金：公司清单读取失败', source.key, (err && err.code) || (err && err.message) || err);
+          schedule(true);
+        });
+    }
+
+    /**
+     * 当前实体的公司清单（数组）。还没读到、或载荷里没有 `companies` 时返回 null，
+     * 别把「分不清」画成「没有公司、值 0 金」。
+     */
+    function currentCompanies(src) {
+      const source = companySource(src);
+      if (!source) return null;
+      let data = null;
+      if (source.country) {
+        data = bankValue.countrySnapshot(source.country, false);
+      } else {
+        const entry = apiCache.peek(source.key);
+        data = entry && entry.value && typeof entry.value === 'object' ? entry.value : null;
+      }
+      return data && Array.isArray(data.companies) ? data.companies : null;
+    }
+
+    /** 公司品质：个人接口放在 `type.quality`，集团 / 国家接口直接放在 `quality`。 */
+    function companyQuality(company) {
+      const type = company && company.type;
+      const nested = type && typeof type === 'object' ? Number(type.quality) : 0;
+      const value = nested > 0 ? nested : Number(company && company.quality);
+      return Number.isFinite(value) && value > 0 ? value : 0;
+    }
+
+    /** 公司产业类型的中文名：个人接口是 `type.name`，集团 / 国家接口是字符串 `type`。 */
+    function companyTypeName(company) {
+      const type = company && company.type;
+      const raw = type && typeof type === 'object' ? type.name : type;
+      const name = String(raw || '').trim();
+      return name ? COMPANY_TYPE_ZH[name] || name : '';
+    }
+
+    /**
+     * 拥有的公司 → 建筑价值：只看品质（Q1–Q5 = 10 / 20 / 60 / 170 / 370 金），所有产业类型同价。
+     * 品质读不到就进 `unknown`、不计入总价（数值后带 `*`、说明里点名）。
+     */
+    function summarizeCompanies(list) {
+      const rows = Array.isArray(list) ? list : [];
+      const lines = [];
+      const unknown = [];
+      let total = 0;
+      let priced = 0;
+
+      rows.forEach((company) => {
+        const name = String((company && company.name) || '').trim() || '未命名公司';
+        const typeName = companyTypeName(company);
+        const quality = companyQuality(company);
+        const gold = BUILDING_GOLD[quality - 1] || 0;
+        const label = name + (typeName ? '（' + typeName + '）' : '');
+        if (!(gold > 0)) {
+          unknown.push(label + (quality ? ' Q' + quality : ''));
+          return;
+        }
+        total += gold;
+        priced += 1;
+        lines.push(label + ' Q' + quality + ' = ' + gold + ' 金');
+      });
+
+      return { count: rows.length, priced, total, lines, unknown };
+    }
+
+    /** 公司清单没变就不重算；key 带当前实体与每家公司的「id + 品质」。 */
+    function currentCompanySum(src, list) {
+      if (!list) {
+        companySum = null;
+        companySumKey = '';
+        return null;
+      }
+      const key =
+        (src ? src.key : '') +
+        '@' +
+        list.map((company) => (company && company.id) + '#' + companyQuality(company)).join(',');
+      if (companySum && companySumKey === key) return companySum;
+      companySum = summarizeCompanies(list);
+      companySumKey = key;
+      return companySum;
+    }
+
+    function companyErrText(err) {
+      const code = err && err.code;
+      if (code === 'NO_TOKEN') return '还没拿到游戏的登录凭据：刷新一下游戏页面，再打开仓库';
+      if (code === 'UNAUTHORIZED') return '凭据已失效：刷新游戏页面重新登录后再试';
+      if (code === 'TIMEOUT') return '读取公司清单超时，重新打开仓库会自动重试';
+      return '读取公司清单失败，重新打开仓库会自动重试';
+    }
+
+    const COMPANY_TAIL =
+      '建筑价值只看公司品质（Q1–Q5 = 10 / 20 / 60 / 170 / 370 金），所有产业类型同价；' +
+      '只统计当前页面所属账号 / 集团 / 国家名下的公司，不含正在出售或别人名下的';
+
+    /** 公司建筑价值的悬浮说明：逐家列明「公司 · 产业 · 品质 = 金」。 */
+    function companyTitle(src, list, sum) {
+      const owner = ownerLabel(src);
+      if (!list || !sum) {
+        const reason = companyError
+          ? companyErrText(companyError)
+          : apiClient.state === 'none'
+            ? '还没拿到游戏的登录凭据：刷新一下游戏页面，再打开仓库'
+            : src && src.kind === 'country'
+              ? '正在读取国家详情，或这次没读到（重新打开仓库会再试）'
+              : '正在读取公司清单…';
+        return owner + '名下的公司还没读到：' + reason + '（按 0 计入总资产）';
+      }
+      if (!list.length) return owner + '名下目前没有公司（按 0 计入总资产）';
+
+      const notes = sum.unknown.length
+        ? ['* 另有 ' + sum.unknown.length + ' 家公司的品质读不到，未计入：' + sum.unknown.join('、')]
+        : [];
+      return [owner + '名下 ' + sum.count + ' 家公司，已计价 ' + sum.priced + ' 家']
+        .concat(sum.lines)
+        .concat(['合计 ' + goldText(sum.total) + ' 金'])
+        .concat(notes)
+        .concat([COMPANY_TAIL])
+        .join('\n');
     }
 
     /**
@@ -11664,16 +11886,18 @@
     }
 
     /** 未加载的项按 0 计入总资产，说明里点名，别让数字看着像已经算全了。 */
-    function assetsTitle(sum, wallet, orders, sells) {
+    function assetsTitle(sum, wallet, orders, sells, buildings) {
       const goods = sum && sum.pricedQty ? goldText(sum.total) + ' 金' : '还没读到（按 0 计）';
       const listed = sells ? goldText(sells.total) + ' 金' : '还没读到（按 0 计）';
       const money = wallet.ready ? goldText(wallet.total) + ' 金' : '还没读到（按 0 计）';
       const market = orders ? goldText(orders.total) + ' 金' : '还没读到（按 0 计）';
+      const built = buildings ? goldText(buildings.total) + ' 金' : '还没读到（按 0 计）';
       const assets =
         (sum && sum.pricedQty ? sum.total : 0) +
         (sells ? sells.total : 0) +
         wallet.total +
-        (orders ? orders.total : 0);
+        (orders ? orders.total : 0) +
+        (buildings ? buildings.total : 0);
       const notes = [];
       if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
       if (!sells) {
@@ -11692,12 +11916,18 @@
       } else if (orders.pending.length) {
         notes.push('* 另有 ' + orders.pending.length + ' 种挂单货币没有可用的换汇买单，未计入');
       }
+      if (!buildings) {
+        notes.push('* 公司建筑价值还没读到，按 0 计入');
+      } else if (buildings.unknown.length) {
+        notes.push('* 另有 ' + buildings.unknown.length + ' 家公司的品质读不到，建筑价值按 0 计入');
+      }
       return [
-        '总资产 = 仓库商品价值 + 商品市场订单 + 持有货币价值 + 货币挂单价值',
+        '总资产 = 仓库商品价值 + 商品市场订单 + 持有货币价值 + 货币挂单价值 + 公司建筑价值',
         '仓库商品：' + goods,
         '商品市场订单：' + listed,
         '持有货币：' + money,
-        '货币挂单：' + market
+        '货币挂单：' + market,
+        '公司建筑：' + built
       ]
         .concat(notes)
         .concat(['合计 ' + goldText(assets) + ' 金' + (notes.length ? '（有未计入项）' : '')])
@@ -11705,8 +11935,9 @@
     }
 
     /**
-     * 总计行：最左「总资产」（仓库商品 + 商品市场订单 + 持有货币 + 货币市场挂单，未加载的项按 0 计）、
-     * 「仓库商品价值」、「商品市场订单」、「持有货币价值」、「货币挂单价值」。
+     * 总计行：最左「总资产」（仓库商品 + 商品市场订单 + 持有货币 + 货币市场挂单 + 公司建筑，
+     * 未加载的项按 0 计）、「仓库商品价值」、「商品市场订单」、「持有货币价值」、「货币挂单价值」、
+     * 「公司建筑价值」。
      */
     function paintTotal(root, sum, live, allowFetch, src, data) {
       // 容量条在 `.storage-hero` 里，不在滚动区 `.storage-body` 内
@@ -11740,6 +11971,10 @@
       const sellList = ownSells(src);
       const sells = currentSellSum(src, sellList);
 
+      // 公司建筑：只算当前页面所属账号 / 集团 / 国家名下的公司，价值只看品质
+      const companyList = currentCompanies(src);
+      const buildings = currentCompanySum(src, companyList);
+
       const goodsTotal = sum && sum.pricedQty ? sum.total : 0;
       const goodsPartial = Boolean(sum && (sum.unpricedQty || sum.unknownQty));
       const sellsPartial = Boolean(
@@ -11747,16 +11982,24 @@
       );
       const moneyPartial = wallet.pending.length > 0;
       const ordersPartial = Boolean(orders && orders.pending.length);
-      const assets = goodsTotal + (sells ? sells.total : 0) + wallet.total + (orders ? orders.total : 0);
+      const buildsPartial = Boolean(buildings && buildings.unknown.length);
+      const assets =
+        goodsTotal +
+        (sells ? sells.total : 0) +
+        wallet.total +
+        (orders ? orders.total : 0) +
+        (buildings ? buildings.total : 0);
       const assetsPartial =
         goodsPartial ||
         sellsPartial ||
         moneyPartial ||
         ordersPartial ||
+        buildsPartial ||
         !sum ||
         !sells ||
         !wallet.ready ||
-        !orders;
+        !orders ||
+        !buildings;
 
       const key = [
         'ok',
@@ -11775,7 +12018,10 @@
         orders ? 1 : 0,
         orders ? orders.total : 0,
         ordersPartial ? 1 : 0,
-        own ? own.offers + 'x' + own.amounts.size : 'pending'
+        own ? own.offers + 'x' + own.amounts.size : 'pending',
+        buildings ? 1 : 0,
+        buildings ? buildings.total + 'x' + buildings.priced : 'pending',
+        buildsPartial ? 1 : 0
       ].join('|');
       if (row.getAttribute('data-key') === key) return;
       row.setAttribute('data-key', key);
@@ -11788,7 +12034,7 @@
             ? '仓库里目前没有物品'
             : pendingReason();
 
-      // 三行：总资产 / 商品（仓库 + 商品市场订单）/ 货币（持有 + 货币挂单）
+      // 四行：总资产 / 商品（仓库 + 商品市场订单）/ 货币（持有 + 货币挂单）/ 公司建筑
       const lineOf = (figures) => {
         const line = document.createElement('div');
         line.style.cssText = LINE_STYLE;
@@ -11797,7 +12043,9 @@
       };
 
       row.appendChild(
-        lineOf([buildFigure('总资产', assets, assetsPartial, assetsTitle(sum, wallet, orders, sells))])
+        lineOf([
+          buildFigure('总资产', assets, assetsPartial, assetsTitle(sum, wallet, orders, sells, buildings))
+        ])
       );
       row.appendChild(
         lineOf([
@@ -11825,6 +12073,16 @@
           )
         ])
       );
+      row.appendChild(
+        lineOf([
+          buildFigure(
+            '公司建筑价值',
+            buildings ? buildings.total : null,
+            buildsPartial,
+            companyTitle(src, companyList, buildings)
+          )
+        ])
+      );
     }
 
     /** allowFetch=false 的那一轮（页面静止重扫）不请求库存，只按缓存重算。 */
@@ -11839,6 +12097,7 @@
         ensureInventory(src, allowFetch !== false);
         ensureOrders(allowFetch !== false);
         ensureSells(allowFetch !== false);
+        ensureCompanies(src, allowFetch !== false);
 
         const data =
           invEntry && invEntry.value && typeof invEntry.value === 'object' ? invEntry.value : null;
@@ -11944,6 +12203,19 @@
           if (running) schedule(true);
         });
       }
+      // 公司清单（个人 / 集团）与国家详情（国库）晚到：建筑价值到货后重画一次
+      if (!offCompanies) {
+        offCompanies = apiCache.watch(
+          (key) =>
+            typeof key === 'string' &&
+            (key === MINE_PATH ||
+              key.indexOf('/holding/details/') === 0 ||
+              key.indexOf('/country/details/') === 0),
+          () => {
+            if (running) schedule(false);
+          }
+        );
+      }
       warmUp();
       if (typeof MutationObserver === 'function') {
         observer = new MutationObserver(() => {
@@ -11970,6 +12242,10 @@
       if (offCountries) {
         offCountries();
         offCountries = null;
+      }
+      if (offCompanies) {
+        offCompanies();
+        offCompanies = null;
       }
       if (observer) {
         observer.disconnect();
@@ -12001,7 +12277,7 @@
       schedule();
     }
 
-    // 凭据晚到 / 换凭据：库存、货币挂单与商品卖单都要按新凭据重拉
+    // 凭据晚到 / 换凭据：库存、货币挂单、商品卖单与公司清单都要按新凭据重拉
     //（apiCache 里的旧条目已被 dropSessionCache 清掉）
     apiClient.onAuth(() => {
       if (!running) return;
@@ -12014,10 +12290,14 @@
       sellEntry = null;
       sellError = null;
       sellRetryAt = 0;
+      companyError = null;
+      companyRetryAt = 0;
       sumCache = null;
       sumKey = '';
       sellSum = null;
       sellSumKey = '';
+      companySum = null;
+      companySumKey = '';
       schedule();
     });
 
@@ -12118,21 +12398,30 @@
     }
 
     /**
+     * 国家详情（`GET /country/details/{id}`）的原始载荷：银行页读它的 `wallet`，
+     * 仓库总计行的「公司建筑价值」读它的 `companies`——同一个 key、同一份缓存，谁也不额外发请求。
+     * `allowFetch !== false` 的那一轮（玩家动作）才补拉，页面静止重扫只读缓存。
+     */
+    function countrySnapshot(countryId, allowFetch) {
+      const key = '/country/details/' + countryId;
+      if (!apiCache.fresh(key) && allowFetch !== false && apiClient.state === 'ok') {
+        // 缓存太旧 / 还没拉到就补一次；并发合并与失败冷却都在 apiCache 里
+        apiCache.ensure(key, () => apiClient.call(key, { object: true }), COUNTRY_OPTS).catch((err) => {
+          log('国家详情读取失败', (err && err.code) || (err && err.message) || err);
+        });
+      }
+
+      const entry = apiCache.peek(key);
+      return entry && entry.value && typeof entry.value === 'object' ? entry.value : null;
+    }
+
+    /**
      * 国家详情里的钱包：`GET /country/details/{id}` → `data.wallet`（`[{ code, amount }]`）。
      * 页面上的余额属于国库，和自己的 `getuser.wallet` 不是一回事，所以看国家时只用这一份。
      * 返回 `{ ready, label, items }`；金币代码是 `GOLD`，货币 id 由国家清单反查（金币记 0）。
      */
     function countryWallet(countryId, allowFetch) {
-      const key = '/country/details/' + countryId;
-      if (!apiCache.fresh(key) && allowFetch !== false && apiClient.state === 'ok') {
-        // 缓存太旧 / 还没拉到就补一次；并发合并与失败冷却都在 apiCache 里
-        apiCache.ensure(key, () => apiClient.call(key, { object: true }), COUNTRY_OPTS).catch((err) => {
-          log('银行折金：国家详情读取失败', (err && err.code) || (err && err.message) || err);
-        });
-      }
-
-      const entry = apiCache.peek(key);
-      const data = entry && entry.value && typeof entry.value === 'object' ? entry.value : null;
+      const data = countrySnapshot(countryId, allowFetch);
       const list = data && Array.isArray(data.wallet) ? data.wallet : null;
       if (!list) return { ready: false, label: '国库钱包', items: [] };
 
@@ -12831,6 +13120,8 @@
       inventoryWalletSummary,
       /** 货币市场未成交挂单的折金汇总：仓库总计行「货币挂单价值」用。 */
       coinOrderSummary,
+      /** 国家详情的原始载荷（缓存口径与银行页相同）：仓库看国库时读它的 `companies` 算建筑价值。 */
+      countrySnapshot,
       start,
       stop,
       sync
@@ -14490,17 +14781,8 @@
       const MAX_REQUESTS = 300;
       /** 符合条件时最多展示这么多条，更多只统计不渲染。 */
       const DISPLAY_LIMIT = 50;
-      /** 公司类型：接口给英文，这里按游戏里的中文名对照；未知类型照原样显示。 */
-      const JOB_TYPE_ZH = {
-        'Aerial Weapon Factory': '空战武器工厂',
-        'Airlines Company': '航空公司',
-        Farm: '农场',
-        'Food Factory': '食品工厂',
-        'Iron Mine': '铁矿',
-        'Oil Well': '油井',
-        'Titanium Mine': '钛矿',
-        'Weapons Factory': '武器工厂'
-      };
+      /** 公司类型中文名：与仓库「公司建筑价值」共用 `COMPANY_TYPE_ZH`，未知类型照原样显示。 */
+      const JOB_TYPE_ZH = COMPANY_TYPE_ZH;
       /** 岗位按「国家 + 页」缓存 2 分钟（apiCache），门槛只决定读到第几页。 */
       const JOB_PATH = '/market/jobs/get';
 
