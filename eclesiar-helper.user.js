@@ -10948,8 +10948,10 @@
 
     /**
      * 当前页面实体的公司清单在哪个接口：
-     *  - 个人仓库：`GET /jobs/companies/fragment/mine`（账号自己名下的公司，`type.quality`）；
-     *  - 集团仓库：`GET /holding/details/{id}` 的 `companies`（`quality`）；
+     *  - 个人仓库：`GET /jobs/companies/fragment/mine`（账号自己名下的公司，`type.quality`）——
+     *    这个接口只认游戏登录凭据，带专用 API 密钥会拿不到自己的公司（同 `/account/getuser`），
+     *    所以 `login: true`；
+     *  - 集团仓库：`GET /holding/details/{id}` 的 `companies`（`quality`），专用密钥可用；
      *  - 国库：`GET /country/details/{id}` 的 `companies`（与银行页共用同一份缓存）。
      */
     function companySource(src) {
@@ -10960,7 +10962,7 @@
       if (src.kind === 'country') {
         return src.id ? { key: '/country/details/' + src.id, country: src.id } : null;
       }
-      return { key: MINE_PATH };
+      return { key: MINE_PATH, login: true };
     }
 
     /**
@@ -10988,9 +10990,11 @@
       if (allowFetch === false) return;
       if (companyLoading || Date.now() < companyRetryAt) return;
 
+      // 个人那份必须用玩家自己的登录凭据（专用密钥读不到「我的公司」），其余两个接口沿用默认优先级
+      const callOpts = source.login ? { login: true, object: true } : { object: true };
       companyLoading = true;
       apiCache
-        .ensure(source.key, () => apiClient.call(source.key, { object: true }), COMPANY_OPTS)
+        .ensure(source.key, () => apiClient.call(source.key, callOpts), COMPANY_OPTS)
         .then(() => {
           // 先解锁再判 key：期间切了仓库也不能把这个实体一直卡在「读取中」
           companyLoading = false;
