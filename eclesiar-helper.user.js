@@ -7921,8 +7921,13 @@
     const KEY_GOODS = 'convertGoods';
     const KEY_ASSETS = 'convertAssets';
     let master = storage.read(KEY_MASTER, true) !== false;
-    let goods = storage.read(KEY_GOODS, true) !== false;
-    let assets = storage.read(KEY_ASSETS, true) !== false;
+    // 主开关关着时分项一律按「关」算：旧版本可能残留 true，不能让它一开主开关就自动生效
+    let goods = master && storage.read(KEY_GOODS, true) !== false;
+    let assets = master && storage.read(KEY_ASSETS, true) !== false;
+    if (!master) {
+      storage.write(KEY_GOODS, false);
+      storage.write(KEY_ASSETS, false);
+    }
 
     return {
       get master() {
@@ -7934,11 +7939,25 @@
       get assets() {
         return assets;
       },
+      /**
+       * 关掉主开关时两个分项一起关掉：主开关关着时分项不起作用，
+       * 还留着勾选会让人以为「重新打开主开关，商品换算就还在」。
+       * 重新打开主开关**不**恢复分项——要用就自己再勾一次。
+       */
       setMaster(next) {
         const value = next === true;
         if (value === master) return;
         master = value;
         storage.write(KEY_MASTER, value);
+        if (value) return;
+        if (goods) {
+          goods = false;
+          storage.write(KEY_GOODS, false);
+        }
+        if (assets) {
+          assets = false;
+          storage.write(KEY_ASSETS, false);
+        }
       },
       setGoods(next) {
         const value = next === true;
@@ -14781,7 +14800,7 @@
           }
           // 汇率和领土是串着跑的：汇率还没拉完时先报汇率，别让人以为卡住了
           if (ratesLoading && progress.done === 0) {
-            statusEl.textContent = '正在拉取全球汇率（与「汇率」页共用）…';
+            statusEl.textContent = '正在拉取全球汇率…';
             return;
           }
           // 领土现在是一个批量接口，不再逐国请求，所以不报「X/Y 个国家」
@@ -16113,10 +16132,6 @@
             <input type="checkbox" data-role="convert-assets">
             <span>仓库页计算资产</span>
           </label>
-          <p class="eh-note">
-            主开关打开时，游戏启动会加载一次汇率；商品行情只在进入需要它的页面
-            （市场 / 公司管理 / 仓库）时按需加载。
-          </p>
           <label class="eh-gd-switch">
             <input type="checkbox" data-role="regions">
             <span>不在当地时展示目标地区列表</span>
