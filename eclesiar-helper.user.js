@@ -13462,6 +13462,9 @@
    * 展示：
    *  - 消息正文 = 本地 `HH:mm`；不在本地「今天」的消息补日期，写成 `MM-DD HH:mm`；
    *    完整本地日期与游戏原始时间写进 `title`。正文不加「次日 / 前日」这类字眼。
+   *  - 通知列表（`/zh-CN/notifications`）**一律**写成 `MM-DD HH:mm`：
+   *    它的分组标题是**游戏日**（游戏按 UTC 换日），不补日期就看不出本地是哪一天；
+   *    日期格式同样跟随「日期格式」开关。
    *  - HUD = 本地 `HH:MM:SS`，日期也同步成本地 `DD/MM`（沿用游戏自己的格式）；
    *    「第 N 天」是游戏内天数，不动。
    *
@@ -13472,6 +13475,8 @@
    *  - HUD 每秒由 React 重渲染，观察器立即补写（写前比对；React 刚写回的那一帧会先被读到，
    *    正是依靠它拿游戏原文刷新偏移）；
    *  - 聊天面板是浮层，不按路由挂载：`[data-onboarding-anchor="chat-panel"]` 里出现时间节点就处理；
+   *    通知列表的时间节点是 `time[title]`（正文只有 `HH:mm`，日期在 `title` 里），
+   *    与聊天消息同格式同处理，只是强制带日期；分组标题（今天 / 昨天）代表游戏日，不动。
    *  - 报纸（`nm-` 命名空间）也归这里，但口径不同：
    *    顶部刊头 / 底部元信息 / 列表条目只有日期（`DD/MM/YYYY`），**只重排顺序、不换日**
    *    ——没有时刻就没有办法判断跨时区该算哪一天；只有读者来信的时间带时分
@@ -13483,6 +13488,13 @@
     /** 日期格式开关：`YYYY-MM-DD`（展示只到 `MM-DD`）与游戏默认的 `DD/MM`。 */
     const KEY_ISO = 'chatDateIso';
     const PANEL = '[data-onboarding-anchor="chat-panel"]';
+    /**
+     * 通知列表是独立路由（`/zh-CN/notifications`），挂在 `#modal-root` 下、不在聊天浮层里：
+     * `section > ul.notifications-modal-list > li > … > time[title]`，
+     * 正文只有 `HH:mm`，日期在 `title`（「2026年12月2日 09:51」）。分组标题是游戏日，不动。
+     */
+    const NOTE_ROOT = '.notifications-modal-canvas';
+    const NOTE_TIME = 'ul.notifications-modal-list time[title]';
     /** 游戏写的 title：「2026年12月2日 01:07」。 */
     const TITLE_RE = /^(\d{4})年(\d{1,2})月(\d{1,2})日 (\d{1,2}):(\d{2})$/;
     const CLOCK_RE = /^\d{1,2}:\d{2}$/;
@@ -13653,8 +13665,9 @@
     /**
      * 游戏墙钟（title 里的时间）→ 本地正文与悬浮说明。
      * 不在本地今天的消息带 `MM-DD`，免得相隔一天的两条消息都只写时分、看不出差别。
+     * `forceDate` 给通知列表用：那边按**游戏日**分组，一律带日期才看得出本地是哪天。
      */
-    function localize(title, text) {
+    function localize(title, text, forceDate) {
       const match = TITLE_RE.exec(String(title || '').trim());
       if (!match) return null;
       if (!CLOCK_RE.test(text)) return null;
@@ -13666,7 +13679,7 @@
 
       const clock = pad(at.getUTCHours()) + ':' + pad(at.getUTCMinutes());
       const sameDay = isLocalToday(at);
-      const label = sameDay ? clock : formatDay(at) + ' ' + clock;
+      const label = sameDay && !forceDate ? clock : formatDay(at) + ' ' + clock;
       const tip =
         '本地时间 ' +
         formatFullDate(at) +
@@ -13702,8 +13715,9 @@
      *    以它为准重记原文（否则关开关时会还原成上一条消息的时间）；
      *  - 它已经被我们改成「本地时间 …」→ 用 WeakMap 里记下的原文。
      * 正文也与 title 里的时分一致（游戏两处都写 HH:mm），所以原文文本可以从 title 还原。
+     * `forceDate` 用于通知列表：那边按游戏日分组，每条都要带本地日期。
      */
-    function paintOne(el) {
+    function paintOne(el, forceDate) {
       const title = (el.getAttribute('title') || '').trim();
       const match = TITLE_RE.exec(title);
       let origin = originals.get(el);
@@ -13715,7 +13729,7 @@
         return;
       }
 
-      const hit = localize(origin.title, origin.text);
+      const hit = localize(origin.title, origin.text, forceDate);
       if (!hit) {
         // 已经改过、但原文现在读不出来（例如游戏换了 title 格式）：还原，别留半截
         if (el.hasAttribute(ATTR)) restore(el);
@@ -14117,6 +14131,8 @@
         const nodes = panels[i].querySelectorAll('span[title]');
         for (let j = 0; j < nodes.length; j += 1) paintOne(nodes[j]);
       }
+      // 通知列表一律带日期：分组标题是游戏日（按 UTC 换日），只写时分看不出本地是哪天
+      document.querySelectorAll(NOTE_TIME).forEach((el) => paintOne(el, true));
     }
 
     function paintAll() {
@@ -14176,7 +14192,7 @@
           hudDirty = true;
           continue;
         }
-        if (el && el.closest && el.closest(PANEL)) {
+        if (el && el.closest && (el.closest(PANEL) || el.closest(NOTE_ROOT))) {
           listDirty = true;
           continue;
         }
@@ -14190,8 +14206,9 @@
             const node = added[j];
             if (!node || node.nodeType !== 1) continue;
             if (
-              (node.matches && node.matches(PANEL)) ||
-              (node.querySelector && node.querySelector(PANEL))
+              (node.matches && (node.matches(PANEL) || node.matches(NOTE_ROOT))) ||
+              (node.querySelector &&
+                (node.querySelector(PANEL) || node.querySelector(NOTE_ROOT)))
             ) {
               listDirty = true;
               break;
