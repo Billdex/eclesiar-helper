@@ -13681,9 +13681,10 @@
     function restore(el) {
       const origin = originals.get(el);
       if (!origin) return;
-      // 报纸卡片里的日期 span 还带着时钟图标：按记下的文本节点还原，别把子节点一起清掉
-      if (origin.node && origin.node.isConnected) {
-        if ((origin.node.nodeValue || '') !== origin.text) origin.node.nodeValue = origin.text;
+      // 报纸卡片里的日期 span 还带着时钟图标：按文本节点还原，别把子节点一起清掉
+      const node = origin.node && origin.node.isConnected ? origin.node : findAnyTextNode(el);
+      if (node) {
+        if ((node.nodeValue || '') !== origin.text) node.nodeValue = origin.text;
       } else if ((el.textContent || '').trim() !== origin.text) {
         el.textContent = origin.text;
       }
@@ -13754,6 +13755,19 @@
     }
 
     /**
+     * 元素里的第一个文本节点（不看内容）：已经写成 ISO 之后 `findTextNode` 就认不出来了，
+     * 靠它拿到**当前**那个节点。不能用 `el.textContent = …` 兜底——那会换掉整条文本节点，
+     * 每写一次都触发一次新的 characterData 变更，观察器再重扫，就成了自我循环。
+     */
+    function findAnyTextNode(el) {
+      const nodes = el.childNodes;
+      for (let i = 0; i < nodes.length; i += 1) {
+        if (nodes[i].nodeType === 3) return nodes[i];
+      }
+      return null;
+    }
+
+    /**
      * 只有日期的位置（刊头、底部元信息、列表条目、报纸卡片）：只重排顺序，**不换日**。
      * 原文没有时刻，跨时区换算等于凭空猜「哪一天」，日志类信息宁可不动。
      */
@@ -13761,23 +13775,30 @@
       const textNode = findTextNode(el, DATE_FULL_RE);
       const origin = originals.get(el);
       let source = '';
-      if (textNode) source = textNode.nodeValue.trim();
-      else if (origin && DATE_FULL_RE.test(origin.text)) source = origin.text;
-      if (!source) {
+      if (textNode) {
+        const current = textNode.nodeValue.trim();
+        // 文本恰好是我们上次写出去的值（关掉 ISO 后与游戏原文同形）：不能当成新的原文
+        source = origin && origin.painted === current ? origin.text : current;
+      } else if (origin && DATE_FULL_RE.test(origin.text)) {
+        source = origin.text;
+      }
+      if (!source || !DATE_FULL_RE.test(source)) {
         // 节点已被 React 换成别的内容：丢掉旧记录，别在下一轮把旧日期写回去
         if (origin) originals.delete(el);
         el.removeAttribute(ATTR);
         return;
       }
-      const node = textNode || origin.node;
-      if (!origin || origin.text !== source) originals.set(el, { text: source, node });
+      // 每轮都把「当前」文本节点记下来：React 重建过节点时旧引用会失效，不能一直用它
+      const node = textNode || findAnyTextNode(el) || (origin && origin.node);
       const match = DATE_FULL_RE.exec(source);
       const next = formatFullGame(match[3], match[2], match[1]);
+      // `painted` 记下这一轮写出去的值，下一轮靠它区分「我们写的」与「React 写的」
+      originals.set(el, { text: source, node, painted: next });
       if (next === source) {
         if (el.hasAttribute(ATTR)) restore(el);
         return;
       }
-      if (node && node.isConnected && (node.nodeValue || '') !== next) node.nodeValue = next;
+      if (node && (node.nodeValue || '') !== next) node.nodeValue = next;
       if (!el.hasAttribute(ATTR)) el.setAttribute(ATTR, '');
     }
 
@@ -13787,23 +13808,24 @@
      */
     function paintPressStamp(el) {
       const textNode = findTextNode(el, STAMP_RE);
-      let origin = originals.get(el);
+      const origin = originals.get(el);
       let source = '';
-      if (textNode) source = textNode.nodeValue.trim();
-      else if (origin && STAMP_RE.test(origin.text)) source = origin.text;
-      if (!source) {
+      if (textNode) {
+        const current = textNode.nodeValue.trim();
+        // 关掉「YYYY-MM-DD」后，我们写出去的也是 `DD/MM/YYYY HH:mm`，与游戏原文同形。
+        // 不比对就会把本地时间当成游戏时间再加一次偏移，时间会一直往后跳（表现为循环变化）。
+        source = origin && origin.painted === current ? origin.text : current;
+      } else if (origin && STAMP_RE.test(origin.text)) {
+        source = origin.text;
+      }
+      if (!source || !STAMP_RE.test(source)) {
         if (origin) originals.delete(el);
         el.removeAttribute(ATTR);
         return;
       }
-      if (!origin || origin.text !== source) {
-        origin = {
-          text: source,
-          title: el.getAttribute('title'),
-          node: textNode || (origin && origin.node)
-        };
-        originals.set(el, origin);
-      }
+      // 同上：节点引用跟着 React 走，别把旧节点当成唯一写入目标
+      const node = textNode || findAnyTextNode(el) || origin.node;
+      const originalTitle = origin ? origin.title : el.getAttribute('title');
 
       const match = STAMP_RE.exec(source);
       const year = Number(match[3]);
@@ -13831,19 +13853,17 @@
           '）';
       } else {
         next = formatFullGame(year, month, day) + ' ' + gameClock;
-        tip = origin.title;
+        tip = originalTitle;
       }
 
-      if (next === source && tip === origin.title) {
+      // `painted` = 这一轮写出去的文本；下一轮遇到同形文本时靠它认回原文
+      originals.set(el, { text: source, node, painted: next, title: originalTitle });
+
+      if (next === source && tip === originalTitle) {
         if (el.hasAttribute(ATTR)) restore(el);
         return;
       }
-      const node = origin.node;
-      if (node && node.isConnected) {
-        if ((node.nodeValue || '') !== next) node.nodeValue = next;
-      } else if ((el.textContent || '').trim() !== next) {
-        el.textContent = next;
-      }
+      if (node && (node.nodeValue || '') !== next) node.nodeValue = next;
       writeTitle(el, tip);
       if (!el.hasAttribute(ATTR)) el.setAttribute(ATTR, '');
     }
