@@ -6447,16 +6447,16 @@
 
   /**
    * 「全球行情还没到」时的轻提示文案（公司管理页 / 仓库弹层共用）。
-   * 商品估值要等一轮各国行情抓完（首次 10–20 秒），这期间徽标只能显示「—」，
+   * 商品估值要等一轮各国行情抓完（约 10–20 秒），这期间徽标只能显示「—」，
    * 给一行灰字说明当前是「加载中 / 加载失败 / 各国都没挂单」，成功拿到行情后返回空串。
    */
   function goodsHintText() {
     if (goodsFeed.ready) return '';
     if (goodsSnapshot.error) return '全球行情加载失败，可在插件「市场」页点「刷新行情」重试';
     if (goodsSnapshot.checkedAt && !goodsSnapshot.loading) {
-      return '各国市场当前都没有商品挂单，暂时算不出全球最低采购价';
+      return '各国市场当前都没有商品挂单，无法计算全球最低采购价';
     }
-    return '正在加载全球行情…（折算黄金价值，首次约 10–20 秒）';
+    return '正在加载全球行情…';
   }
 
   /**
@@ -6688,7 +6688,8 @@
    * 全球商品行情快照：面板「市场」页与需要商品行情的页面共用同一份
    * （市场页「比全球最低贵多少」、公司管理页产能价值、仓库页商品估值）。
    * 统一负责抓取、并发去重、TTL 判断与过期重拉；抓完自动 publish 给 goodsFeed。
-   * 什么时候抓由调用方决定：面板挂载 / 切到本标签，或页面按需（`convert.goods` 打开且进入相关页面）。
+   * 什么时候抓由调用方决定：面板挂载 / 切到本标签，或页面按需
+   * （`convert.goods` 或 `convert.assets` 打开且进入相关页面）。
    *
    * 订阅回调签名 (kind, payload)：
    *   reset —— 新一轮开始，entries 重建为待抓清单；
@@ -7908,10 +7909,12 @@
    * 金价换算的三个开关（设置页「功能开关」）：
    *  - master「使用金价换算」：总开关，同时决定游戏启动时是否预抓一次汇率。
    *    打开后工作页 / 公司管理页 / 银行页的货币折金才有报价可用；关掉后所有标注都不画。
-   *  - goods「商品换算为金价」：进市场页 / 公司管理页 / 仓库弹层时按需加载全球商品行情，
-   *    用于「比全球最低贵多少」、产能价值、成本 / 净收益、仓库分类与商品订单估值。
-   *  - assets「仓库页计算资产」：仓库弹层的总资产块。货币 / 挂单 / 建筑只要汇率，
-   *    商品部分仍取决于 goods——关掉 goods 也能单独算资产（商品项按 0 计入并在悬浮说明里点名）。
+   *  - goods「计算商品价值」：仓库页之外的游戏页面是否展示按全球行情折算的商品价值——
+   *    市场页「比全球最低贵多少」、公司管理页产能 / 成本 / 净收益。
+   *    打开时这些页面会按需加载全球商品行情。
+   *  - assets「仓库资产统计」：仓库页的整块统计（分类徽标 + 总计块），
+   *    同时决定仓库页要不要拉取与计算。商品行情与商品市场订单由这一块自己按需加载，
+   *  **不依赖 goods**——只开它、关掉 goods 也能算出完整的仓库资产。
    *
    * 主开关沿用旧键 `marketBadge`：老用户原来关掉的「显示金价换算」，升级后仍是关闭。
    * 分项默认全开。这里只管「显示不显示 / 要不要去加载」，抓取仍交给 goodsSnapshot 与 fxFeed。
@@ -8266,7 +8269,7 @@
     const rateOf = (id) => goldRateOf(id, false);
 
     /**
-     * 「比全球最低贵多少」要用全球行情：只在「商品换算为金价」打开时按需拉一轮，
+     * 「比全球最低贵多少」要用全球行情：只在「计算商品价值」打开时按需拉一轮，
      * 命中 10 分钟缓存就什么都不做；关掉时本页只算本国折算价，一个请求都不多发。
      */
     const ensureMarkets = () => {
@@ -8299,7 +8302,7 @@
 
       const gold = info.price * rate;
       // 全球最低价来自共享的全球行情（面板「市场」页或本页按需抓的那一轮）；
-      // 没开「商品换算为金价」时不做全球比价，只显示本国折算价
+      // 没开「计算商品价值」时不做全球比价，只显示本国折算价
       const best = convert.goods ? goodsFeed.bestGold(itemKeyOf(info.row)) : null;
       const diff = best ? gold - best.gold : 0;
 
@@ -9725,7 +9728,7 @@
    *  - 只追加自己的只读节点（data-eh-factory-value），挂在游戏文本的**兄弟位置**或行内末尾
    *    （不进 <b> 内部），不改游戏原有节点、文本、按钮与事件；
    *  - 注入前先查重、写内容前先比对 key，React 重渲染后自动补回；
-   *  - 离开页面 / 关掉「商品换算为金价」/ destroy() 时全部移除，观察器与订阅一起断开。
+   *  - 离开页面 / 关掉「计算商品价值」/ destroy() 时全部移除，观察器与订阅一起断开。
    *
    * 数据：产量与产物名读页面文本（产量行「+35 谷物」、产物图标 alt），品质读
    * `[aria-label="品质 2/5"]`；原料（谷物 / 铁 / 燃料 / 钛）按无品质挂单（#0）算，
@@ -9780,7 +9783,7 @@
     /** 已在调试日志里报过「没有行情」的商品，避免每轮重扫反复刷屏。 */
     const missingLogged = new Set();
 
-    /** 「商品换算为金价」打开时按需拉一轮全球行情：命中 10 分钟缓存就什么都不做。 */
+    /** 「计算商品价值」打开时按需拉一轮全球行情：命中 10 分钟缓存就什么都不做。 */
     const ensureMarkets = () => {
       if (!convert.goods) return;
       goodsFeed.ensure(GOODS_CACHE_MS);
@@ -10856,7 +10859,11 @@
    *
    * 库存走接口：个人 `GET /account/inventory`、国库 `GET /country/{id}/inventory`、
    * 集团 `GET /holding/{id}/inventory`。都只读、只存内存（`apiCache` 60 秒），不落盘、不打日志明细。
-   * 单价仍只读 `goodsFeed` 已有的行情（面板「市场」页抓过或开了自动比价才有），本模块不抓行情。
+   * 商品单价走 `goodsFeed`，行情没到就按需补一轮（见 `ensureMarkets`）。
+   *
+   * 整块都挂在「仓库资产统计」（assets）下面：分类徽标与总计块都由它控制，商品行情与
+   * 商品市场订单也由这一块自己按需加载，**不依赖**「计算商品价值」（goods）——
+   * 那个开关只管仓库页之外的游戏页面（市场页、公司管理页）标注。
    * 页面只用来定位插入点与分类分组；数量以接口为准，所以筛选 / 搜索不会改变价值。
    *
    * 「公司建筑价值」是唯一不看行情的一项：建筑只按品质定价（Q1–Q5 = 10 / 20 / 60 / 170 / 370 金、
@@ -10956,9 +10963,12 @@
     /** 已在调试日志里报过「没有行情」的物品，避免每轮重扫刷屏。 */
     const missingLogged = new Set();
 
-    /** 「商品换算为金价」打开时按需拉一轮全球行情：命中 10 分钟缓存就什么都不做。 */
+    /**
+     * 仓库里要商品行情时按需拉一轮（10 分钟 TTL）：
+     * 分类徽标与总计块都跟「仓库资产统计」，命中缓存就什么都不做。
+     */
     const ensureMarkets = () => {
-      if (!convert.goods) return;
+      if (!convert.assets) return;
       goodsFeed.ensure(GOODS_CACHE_MS);
     };
 
@@ -12148,40 +12158,25 @@
 
     /** 未加载的项按 0 计入总资产，说明里点名，别让数字看着像已经算全了。 */
     function assetsTitle(sum, wallet, orders, sells, buildings) {
-      const goodsOn = convert.goods;
-      const offNote = '未计入（未开启「商品换算为金价」）';
-      const goods = !goodsOn
-        ? offNote
-        : sum && sum.pricedQty
-          ? goldText(sum.total) + ' 金'
-          : '还没读到（按 0 计）';
-      const listed = !goodsOn
-        ? offNote
-        : sells
-          ? goldText(sells.total) + ' 金'
-          : '还没读到（按 0 计）';
+      const goods = sum && sum.pricedQty ? goldText(sum.total) + ' 金' : '还没读到（按 0 计）';
+      const listed = sells ? goldText(sells.total) + ' 金' : '还没读到（按 0 计）';
       const money = wallet.ready ? goldText(wallet.total) + ' 金' : '还没读到（按 0 计）';
       const market = orders ? goldText(orders.total) + ' 金' : '还没读到（按 0 计）';
       const built = buildings ? goldText(buildings.total) + ' 金' : '还没读到（按 0 计）';
       const assets =
-        (goodsOn && sum && sum.pricedQty ? sum.total : 0) +
+        (sum && sum.pricedQty ? sum.total : 0) +
         (sells ? sells.total : 0) +
         wallet.total +
         (orders ? orders.total : 0) +
         (buildings ? buildings.total : 0);
       const notes = [];
-      if (!goodsOn) {
-        // 关掉「商品换算为金价」时这两项本来就不算：一句话点名，不再分别报「还没读到」
-        notes.push('* 未开启「商品换算为金价」：仓库商品与商品市场订单没有计入总资产');
-      } else {
-        if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
-        if (!sells) {
-          notes.push('* 商品市场卖单还没读到，按 0 计入');
-        } else if (sells.unpricedQty || sells.unknownQty) {
-          notes.push(
-            '* 另有 ' + (sells.unpricedQty + sells.unknownQty) + ' 件挂单商品没有可比的全球挂单价，未计入'
-          );
-        }
+      if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
+      if (!sells) {
+        notes.push('* 商品市场卖单还没读到，按 0 计入');
+      } else if (sells.unpricedQty || sells.unknownQty) {
+        notes.push(
+          '* 另有 ' + (sells.unpricedQty + sells.unknownQty) + ' 件挂单商品没有可比的全球挂单价，未计入'
+        );
       }
       if (!wallet.ready) {
         const name = wallet.label && wallet.label !== '钱包' ? wallet.label : '钱包余额';
@@ -12246,17 +12241,16 @@
 
       // 商品市场订单：只算当前页面所属账号 / 集团 / 国家挂出去还没卖掉的货，
       // 价值按「件数 × 全球最低采购价」重算，不读挂单自己的报价。
-      // 关掉「商品换算为金价」时没有全球最低价可用，这两项整块不计入（也不去拉卖单列表）
-      const goodsOn = convert.goods;
-      const sellList = goodsOn ? ownSells(src) : null;
-      const sells = goodsOn ? currentSellSum(src, sellList) : null;
+      // 这一块跟着「仓库资产统计」自己拉行情，与「计算商品价值」开关无关
+      const sellList = ownSells(src);
+      const sells = currentSellSum(src, sellList);
 
       // 公司建筑：只算当前页面所属账号 / 集团 / 国家名下的公司，价值只看品质
       const companyList = currentCompanies(src);
       const buildings = currentCompanySum(src, companyList);
 
-      const goodsTotal = goodsOn && sum && sum.pricedQty ? sum.total : 0;
-      const goodsPartial = goodsOn ? Boolean(sum && (sum.unpricedQty || sum.unknownQty)) : false;
+      const goodsTotal = sum && sum.pricedQty ? sum.total : 0;
+      const goodsPartial = Boolean(sum && (sum.unpricedQty || sum.unknownQty));
       const sellsPartial = Boolean(
         sells && (sells.unpricedQty || sells.unknownQty || (sellEntry && sellEntry.partial))
       );
@@ -12270,7 +12264,6 @@
         (orders ? orders.total : 0) +
         (buildings ? buildings.total : 0);
       const assetsPartial =
-        !goodsOn ||
         goodsPartial ||
         sellsPartial ||
         moneyPartial ||
@@ -12284,7 +12277,6 @@
 
       const key = [
         'ok',
-        goodsOn ? 1 : 0,
         assets,
         assetsPartial ? 1 : 0,
         sum ? sum.total + 'x' + sum.units + 'x' + sum.pricedQty : 'pending',
@@ -12309,16 +12301,13 @@
       row.setAttribute('data-key', key);
       row.textContent = '';
 
-      const goodsTitle = !goodsOn
-        ? '未开启「商品换算为金价」，仓库商品没有计入总资产'
-        : sum && sum.pricedQty
+      const goodsTitle =
+        sum && sum.pricedQty
           ? totalTitle(sum)
           : sum && !sum.units
             ? '仓库里目前没有物品'
             : pendingReason();
-      const sellsTitle = goodsOn
-        ? sellTitle(src, sellList, sells)
-        : '未开启「商品换算为金价」，算不出全球最低采购价，商品市场订单没有计入总资产';
+      const sellsTitle = sellTitle(src, sellList, sells);
 
       // 四行：总资产 / 商品（仓库 + 商品市场订单）/ 货币（持有 + 货币挂单）/ 公司建筑
       const lineOf = (figures) => {
@@ -12335,7 +12324,7 @@
       );
       row.appendChild(
         lineOf([
-          buildFigure('仓库商品价值', goodsOn && sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle),
+          buildFigure('仓库商品价值', sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle),
           buildFigure('商品市场订单', sells ? sells.total : null, sellsPartial, sellsTitle)
         ])
       );
@@ -12373,12 +12362,13 @@
 
     /**
      * 行情还没到时在容量块下面补一行灰字（与公司管理页同一套文案）：
-     * 商品类数字此刻只能显示「—」，先说清是在加载，抓完自动消失。
-     * 关掉「商品换算为金价」时不提示——那时本来就不算商品价值。
+     * 统计块里的商品数字此刻只能显示「—」，先说清是在加载，抓完自动消失。
+     * 只有「仓库资产统计」打开时才提示——那是本页在拉数据；只开「计算商品价值」时
+     * 分类徽标自己等行情（显示「价值 —」），不必在仓库里多挂一行提示。
      */
     function paintHint() {
       const hero = storageHero();
-      const text = convert.goods && hero ? goodsHintText() : '';
+      const text = convert.assets && hero ? goodsHintText() : '';
       const old = document.body ? document.body.querySelector('[' + HINT_ATTR + ']') : null;
       const block = hero ? totalBlock(hero) : null;
       if (!text || !block) {
@@ -12412,22 +12402,22 @@
       if (root) {
         const src = currentSource();
         ensureInventory(src, allowFetch !== false);
-        // 商品估值要全球行情：只在「商品换算为金价」打开时按需拉一轮（10 分钟 TTL）
-        if (convert.goods) ensureMarkets();
+        // 仓库页的商品估值要全球行情：按需拉一轮（10 分钟 TTL，命中缓存不发请求）
+        ensureMarkets();
         if (convert.assets) {
           ensureOrders(allowFetch !== false);
           ensureCompanies(src, allowFetch !== false);
-          // 商品市场订单的估值 = 件数 × 全球最低采购价，没有行情时算不出来，不必白拉列表
-          if (convert.goods) ensureSells(allowFetch !== false);
+          // 商品市场订单的估值 = 件数 × 全球最低采购价，跟着统计块自己拉，与商品换算开关无关
+          ensureSells(allowFetch !== false);
         }
 
         const data =
           invEntry && invEntry.value && typeof invEntry.value === 'object' ? invEntry.value : null;
-        // 关掉「商品换算为金价」时没有单价可用，别白算一遍（也就不必按「暂无行情」刷日志）
-        const sum = convert.goods ? currentSum(data) : null;
+        // 分类徽标与统计块都要单价：行情没到时先按「—」画
+        const sum = currentSum(data);
 
-        // 分类徽标是纯商品折金：关掉「商品换算为金价」就整块不画
-        if (convert.goods) {
+        // 分类徽标属于仓库页的资产统计：跟「仓库资产统计」开关，关掉就整块不画
+        if (convert.assets) {
           readGroups(root).forEach((group) => {
             const type = TYPE_BY_TITLE[group.title];
             if (!type) return;
@@ -12491,7 +12481,7 @@
 
     function start() {
       if (running || !convert.master || !booted || destroyed || !document.body) return;
-      if (!convert.goods && !convert.assets) return;
+      if (!convert.assets) return;
       running = true;
       if (!idleTimer) {
         idleTimer = setInterval(() => {
@@ -12597,7 +12587,7 @@
      * 靠 `.storage-body` 是否在场决定画不画；观察器常驻期间只做本地扫描。
      */
     function sync() {
-      if (!convert.master || !booted || destroyed || (!convert.goods && !convert.assets)) {
+      if (!convert.master || !booted || destroyed || !convert.assets) {
         stop();
         return;
       }
@@ -16126,11 +16116,11 @@
           </label>
           <label class="eh-gd-switch eh-gd-switch--sub">
             <input type="checkbox" data-role="convert-goods">
-            <span>商品换算为金价</span>
+            <span>计算商品价值</span>
           </label>
           <label class="eh-gd-switch eh-gd-switch--sub">
             <input type="checkbox" data-role="convert-assets">
-            <span>仓库页计算资产</span>
+            <span>仓库资产统计</span>
           </label>
           <label class="eh-gd-switch">
             <input type="checkbox" data-role="regions">
@@ -16240,7 +16230,7 @@
         convert.setGoods(goodsToggle.checked);
         syncToggles();
         syncConvert();
-        ctx.log('商品换算为金价', convert.goods ? '开' : '关');
+        ctx.log('计算商品价值', convert.goods ? '开' : '关');
         ctx.ui.reposition();
       });
 
@@ -16248,7 +16238,7 @@
         convert.setAssets(assetsToggle.checked);
         syncToggles();
         syncConvert();
-        ctx.log('仓库页计算资产', convert.assets ? '开' : '关');
+        ctx.log('仓库资产统计', convert.assets ? '开' : '关');
         ctx.ui.reposition();
       });
 
