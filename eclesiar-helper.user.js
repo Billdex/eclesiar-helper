@@ -13472,6 +13472,10 @@
    *  - HUD 每秒由 React 重渲染，观察器立即补写（写前比对；React 刚写回的那一帧会先被读到，
    *    正是依靠它拿游戏原文刷新偏移）；
    *  - 聊天面板是浮层，不按路由挂载：`[data-onboarding-anchor="chat-panel"]` 里出现时间节点就处理；
+   *  - 报纸（`nm-` 命名空间）也归这里，但口径不同：
+   *    顶部刊头 / 底部元信息 / 列表条目只有日期（`DD/MM/YYYY`），**只重排顺序、不换日**
+   *    ——没有时刻就没有办法判断跨时区该算哪一天；只有读者来信的时间带时分
+   *    （`DD/MM/YYYY HH:mm`），才按实测偏移换算成本地时间，跨日时日期一并变；
    *  - 只认中文界面的时间格式（与「税后工资」等其它模块只认中文文案的口径一致）。
    */
   const chatTime = (() => {
@@ -13493,6 +13497,30 @@
     const DATE_GAME_RE = /^(\d{1,2})\/(\d{1,2})$/;
     /** HUD 上可能出现的日期：游戏原文 `DD/MM`，或我们按 ISO 格式写的 `MM-DD`。 */
     const DATE_ANY_RE = /^\d{1,2}[\/-]\d{1,2}$/;
+    /**
+     * 报纸（`newspaper-modal`，类名前缀 `nm-`）：
+     *  - 刊头 `.nm-edition-line` 的「02/12/2026 · Italy版」是同一个文本节点，
+     *    只能按文本节点替换其中一段，整段改写会把版别弄丢；
+     *  - 底部元信息 `.nm-meta-strip strong`、列表条目（`svg.lucide-clock` 的紧邻 `span`）
+     *    是纯日期元素，直接改文本；
+     *  - 读者来信 `.nm-l-time` 是「日期 + 时分」，只有它有时刻可以换算时区。
+     */
+    const PRESS_ROOT = '.nm-paper-wrap, .nm-modal-header, .nm-letter-thread';
+    const PRESS_EDITION = '.nm-edition-line';
+    const PRESS_META = '.nm-meta-strip strong';
+    const PRESS_STAMP = '.nm-l-time';
+    const PRESS_CLOCK = 'svg.lucide-clock';
+    /** `/newspapers` 列表卡片：日期 span 里还带着时钟图标，只能改文本节点。 */
+    const PRESS_CARD = 'button[class*="newspaper-public-article-card"]';
+    /** 列表条目只出现在文章页 / 报纸列表页，按路由限定，避免误伤其它页面上的同名结构。 */
+    const PRESS_ROUTE = /(?:^|\/)(?:article|newspapers)(?:\/|$)/;
+    /** 完整日期：游戏写 `DD/MM/YYYY`（报纸三处都是这个格式）。 */
+    const DATE_FULL_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+    /** 文本节点里内嵌的完整日期（刊头那段与版别连在一起）。 */
+    const DATE_FULL_ANY = /\d{1,2}\/\d{1,2}\/\d{4}/;
+    const DATE_FULL_INLINE = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g;
+    /** 读者来信：`DD/MM/YYYY HH:mm`。 */
+    const STAMP_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4}) (\d{1,2}):(\d{2})$/;
     const ATTR = 'data-eh-chat-time';
     const SCAN_DELAY = 150;
     const WARM_GAP = 500;
@@ -13603,6 +13631,17 @@
       return isoDate ? month + '-' + day : day + '/' + month;
     }
 
+    /**
+     * 报纸的完整日期：开 = `2026-12-02`，关 = 游戏原文 `02/12/2026`。
+     * 入参可能来自正则捕获组（字符串、带前导零），一律先转数字再补零。
+     */
+    function formatFullGame(year, month, day) {
+      const y = Number(year);
+      const m = Number(month);
+      const d = Number(day);
+      return isoDate ? pad(y) + '-' + pad(m) + '-' + pad(d) : pad(d) + '/' + pad(m) + '/' + pad(y);
+    }
+
     /** 悬停说明里的完整日期：ISO 开关打开时带年 `YYYY-MM-DD`，否则用中文写法。 */
     function formatFullDate(wall) {
       const year = wall.getUTCFullYear();
@@ -13642,8 +13681,17 @@
     function restore(el) {
       const origin = originals.get(el);
       if (!origin) return;
-      if ((el.textContent || '').trim() !== origin.text) el.textContent = origin.text;
-      if (el.getAttribute('title') !== origin.title) el.setAttribute('title', origin.title);
+      // 报纸卡片里的日期 span 还带着时钟图标：按记下的文本节点还原，别把子节点一起清掉
+      if (origin.node && origin.node.isConnected) {
+        if ((origin.node.nodeValue || '') !== origin.text) origin.node.nodeValue = origin.text;
+      } else if ((el.textContent || '').trim() !== origin.text) {
+        el.textContent = origin.text;
+      }
+      // 报纸里只有日期的位置不写 title（记录里没有这一项），别凭空补一个空属性
+      if ('title' in origin) {
+        if (origin.title == null) el.removeAttribute('title');
+        else if (el.getAttribute('title') !== origin.title) el.setAttribute('title', origin.title);
+      }
       el.removeAttribute(ATTR);
     }
 
@@ -13681,6 +13729,204 @@
       if ((el.textContent || '').trim() !== hit.label) el.textContent = hit.label;
       if ((el.getAttribute('title') || '').trim() !== hit.tip) el.setAttribute('title', hit.tip);
       if (!el.hasAttribute(ATTR)) el.setAttribute(ATTR, '');
+    }
+
+    /* ---------- 报纸：刊头 / 元信息 / 读者来信 ---------- */
+
+    /** 改 title 前先比对，避免无意义地触发一次属性 mutation。 */
+    function writeTitle(el, value) {
+      if (el.getAttribute('title') === value) return;
+      if (value == null) el.removeAttribute('title');
+      else el.setAttribute('title', value);
+    }
+
+    /**
+     * 在元素**自己的**子节点里找匹配 `re` 的文本节点。
+     * 报纸卡片的日期 span 里还有时钟图标（`svg` 无文本），整段替换 `textContent` 会把图标删掉。
+     */
+    function findTextNode(el, re) {
+      const nodes = el.childNodes;
+      for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i];
+        if (node.nodeType === 3 && re.test((node.nodeValue || '').trim())) return node;
+      }
+      return null;
+    }
+
+    /**
+     * 只有日期的位置（刊头、底部元信息、列表条目、报纸卡片）：只重排顺序，**不换日**。
+     * 原文没有时刻，跨时区换算等于凭空猜「哪一天」，日志类信息宁可不动。
+     */
+    function paintPressDay(el) {
+      const textNode = findTextNode(el, DATE_FULL_RE);
+      const origin = originals.get(el);
+      let source = '';
+      if (textNode) source = textNode.nodeValue.trim();
+      else if (origin && DATE_FULL_RE.test(origin.text)) source = origin.text;
+      if (!source) {
+        // 节点已被 React 换成别的内容：丢掉旧记录，别在下一轮把旧日期写回去
+        if (origin) originals.delete(el);
+        el.removeAttribute(ATTR);
+        return;
+      }
+      const node = textNode || origin.node;
+      if (!origin || origin.text !== source) originals.set(el, { text: source, node });
+      const match = DATE_FULL_RE.exec(source);
+      const next = formatFullGame(match[3], match[2], match[1]);
+      if (next === source) {
+        if (el.hasAttribute(ATTR)) restore(el);
+        return;
+      }
+      if (node && node.isConnected && (node.nodeValue || '') !== next) node.nodeValue = next;
+      if (!el.hasAttribute(ATTR)) el.setAttribute(ATTR, '');
+    }
+
+    /**
+     * 读者来信 `02/12/2026 09:20`：这里既有格式也有时区。
+     * 「本地时区」打开时换算成本地墙钟（跨日时日期一并变），关掉时只重排日期顺序、时分保持原文。
+     */
+    function paintPressStamp(el) {
+      const textNode = findTextNode(el, STAMP_RE);
+      let origin = originals.get(el);
+      let source = '';
+      if (textNode) source = textNode.nodeValue.trim();
+      else if (origin && STAMP_RE.test(origin.text)) source = origin.text;
+      if (!source) {
+        if (origin) originals.delete(el);
+        el.removeAttribute(ATTR);
+        return;
+      }
+      if (!origin || origin.text !== source) {
+        origin = {
+          text: source,
+          title: el.getAttribute('title'),
+          node: textNode || (origin && origin.node)
+        };
+        originals.set(el, origin);
+      }
+
+      const match = STAMP_RE.exec(source);
+      const year = Number(match[3]);
+      const month = Number(match[2]);
+      const day = Number(match[1]);
+      const hour = Number(match[4]);
+      const minute = Number(match[5]);
+      const gameClock = pad(hour) + ':' + pad(minute);
+      let next;
+      let tip;
+      if (enabled) {
+        const wall = localOfGameWall(Date.UTC(year, month - 1, day, hour, minute));
+        const localClock = pad(wall.getUTCHours()) + ':' + pad(wall.getUTCMinutes());
+        next =
+          formatFullGame(wall.getUTCFullYear(), wall.getUTCMonth() + 1, wall.getUTCDate()) +
+          ' ' +
+          localClock;
+        tip =
+          '本地时间 ' +
+          formatFullDate(wall) +
+          ' ' +
+          localClock +
+          '（游戏原始时间 ' +
+          source +
+          '）';
+      } else {
+        next = formatFullGame(year, month, day) + ' ' + gameClock;
+        tip = origin.title;
+      }
+
+      if (next === source && tip === origin.title) {
+        if (el.hasAttribute(ATTR)) restore(el);
+        return;
+      }
+      const node = origin.node;
+      if (node && node.isConnected) {
+        if ((node.nodeValue || '') !== next) node.nodeValue = next;
+      } else if ((el.textContent || '').trim() !== next) {
+        el.textContent = next;
+      }
+      writeTitle(el, tip);
+      if (!el.hasAttribute(ATTR)) el.setAttribute(ATTR, '');
+    }
+
+    /**
+     * 刊头 `02/12/2026 · Italy版` 的日期与版别在同一个文本节点里，
+     * 只换日期那一段；`WeakMap` 记不了「改过哪些节点」，另用一份 Set 供关开关时还原。
+     */
+    const pressText = new WeakMap();
+    const pressNodes = new Set();
+
+    function paintPressTextNode(node) {
+      const raw = node.nodeValue || '';
+      let state = pressText.get(node);
+      let source;
+      if (DATE_FULL_ANY.test(raw)) {
+        source = raw;
+        if (!state || state.text !== raw) {
+          state = { text: raw, painted: raw };
+          pressText.set(node, state);
+        }
+      } else if (state && raw === state.painted) {
+        // 还是我们上一轮写的值：原文从记录里取
+        source = state.text;
+      } else {
+        // 节点被 React 换成别的文案：丢掉旧记录，否则还原时会把旧日期写回去
+        if (state) {
+          pressText.delete(node);
+          pressNodes.delete(node);
+        }
+        return;
+      }
+
+      const next = source.replace(DATE_FULL_INLINE, (all, day, month, year) =>
+        formatFullGame(year, month, day)
+      );
+      if (next === source) {
+        if (raw !== source) node.nodeValue = source;
+        state.painted = source;
+        return;
+      }
+      if (raw !== next) {
+        node.nodeValue = next;
+        pressNodes.add(node);
+      }
+      state.painted = next;
+    }
+
+    function paintPress() {
+      if (!running) return;
+      const lines = document.querySelectorAll(PRESS_EDITION);
+      for (let i = 0; i < lines.length; i += 1) {
+        const walker = document.createTreeWalker(lines[i], NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node) {
+          paintPressTextNode(node);
+          node = walker.nextNode();
+        }
+      }
+      document.querySelectorAll(PRESS_META).forEach((el) => paintPressDay(el));
+      document.querySelectorAll(PRESS_STAMP).forEach((el) => paintPressStamp(el));
+      // 列表条目：时钟图标紧邻的日期。只在报纸相关的页面扫，别的页面上的同名结构不碰
+      if (PRESS_ROUTE.test(location.pathname)) {
+        document.querySelectorAll(PRESS_CLOCK).forEach((icon) => {
+          const el = icon.nextElementSibling;
+          if (el) paintPressDay(el);
+        });
+        // 报纸列表卡片：日期旁同样有图标，但形状是 span 包 svg + 文本
+        document.querySelectorAll(PRESS_CARD).forEach((card) => {
+          card.querySelectorAll('span').forEach((span) => paintPressDay(span));
+        });
+      }
+    }
+
+    /** 关开关 / destroy：刊头改的是文本节点，元素级的 restoreAll 覆盖不到。 */
+    function restorePressText() {
+      pressNodes.forEach((node) => {
+        const state = pressText.get(node);
+        if (!state) return;
+        if ((node.nodeValue || '') !== state.text) node.nodeValue = state.text;
+        pressText.delete(node);
+      });
+      pressNodes.clear();
     }
 
     /* ---------- HUD 时钟 ---------- */
@@ -13859,6 +14105,8 @@
       if (ensureHud()) paintHud();
       // 时间本地化关掉时只可能还剩「日期格式」这一项，消息不处理
       if (enabled) paintMessages();
+      // 报纸只认日期格式这一项，不受「本地时区」总开关影响
+      paintPress();
     }
 
     function restoreAll() {
@@ -13874,14 +14122,19 @@
     }
 
     /**
-     * 两类变化分开处理：
+     * 三类变化分开处理：
      *  - HUD 每秒被 React 重写一次，必须**立即**补写（走 150ms 防抖会看到一闪而过的游戏时间）；
-     *  - 聊天面板里的变化走防抖重扫；页面别处的动画 / 时钟跳动一概不理。
+     *  - 聊天面板里的变化走防抖重扫；页面别处的动画 / 时钟跳动一概不理；
+     *  - 报纸页（模态框 / 文章页）上任何结构变化都可能带出新日期（评论分页、换文章），
+     *    重扫成本只有几个选择器，直接跟着防抖走。
      */
     function onMutations(records) {
       if (!running) return;
       let hudDirty = false;
       let listDirty = false;
+      let pressDirty = false;
+      const pressActive =
+        PRESS_ROUTE.test(location.pathname) || !!document.querySelector(PRESS_ROOT);
 
       // HUD 被整块重建时旧引用失效：置空后由这一轮重新找
       if (huds.some((item) => !item.clockEl.isConnected)) {
@@ -13907,6 +14160,10 @@
           listDirty = true;
           continue;
         }
+        if (pressActive) {
+          if (el && el.closest && el.closest(PRESS_ROOT)) pressDirty = true;
+          else if (record.type === 'childList') pressDirty = true;
+        }
         if (record.type === 'childList') {
           const added = record.addedNodes;
           for (let j = 0; j < added.length; j += 1) {
@@ -13924,7 +14181,7 @@
       }
 
       if (hudDirty) paintHud();
-      if (listDirty) schedule();
+      if (listDirty || pressDirty) schedule();
     }
 
     function start() {
@@ -13977,6 +14234,7 @@
       // 先按记录还原，再丢掉引用；偏移下次开启时从 HUD 重新实测
       restoreHud();
       restoreAll();
+      restorePressText();
       huds = [];
       offsetMin = null;
     }
