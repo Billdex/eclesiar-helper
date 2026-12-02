@@ -1474,7 +1474,7 @@
 
   .eh-gd-hint[data-tone="warn"] { color: #e0b071; }
 
-  /* ---------- 功能开关（设置页：市场页金价 / 地区入口 / 自动比价） ---------- */
+  /* ---------- 功能开关（设置页：金价换算主开关 + 分项 / 地区入口） ---------- */
 
   .eh-gd-switch {
     display: flex;
@@ -1498,6 +1498,13 @@
   }
 
   .eh-gd-switch:hover { color: #c7d3e3; }
+
+  /* 分项开关：挂在主开关下面，缩进一格 */
+  .eh-gd-switch--sub { margin-top: 6px; padding-left: 19px; }
+
+  .eh-gd-switch input:disabled { cursor: not-allowed; opacity: .45; }
+
+  .eh-gd-switch:has(input:disabled) { cursor: default; color: #64738a; }
 
   .eh-gd-meta--sub {
     padding-top: 1px;
@@ -4571,7 +4578,7 @@
   /**
    * 单币种挂单簿：每个币种的买卖两侧各占一个 apiCache key（10 分钟、各自独立）。
    * - `quote(id)` / `side(id, transaction)`：同步读，不触发请求；
-   * - `ensureMany(ids)`：补齐缺失的一侧（命中缓存就不发请求）；
+   * - `ensureMany(ids, sides)`：按需要的方向补齐（默认两侧；命中缓存就不发请求）。只做货币折金的地方传 'BUY'；
    * - `load(ids, hooks)`：跑一轮（默认绕过 TTL），返回**批次句柄**驱动进度 / 重试 / 失败 / 429。
    * 批次句柄随调用栈消失，不常驻；「更新于」与「有没有挂单」都从 key 自身读。
    */
@@ -4639,39 +4646,63 @@
       return apiCache.fresh(sideKey(currencyId, 'SELL')) && apiCache.fresh(sideKey(currencyId, 'BUY'));
     }
 
-    /** 并发跑一组任务（默认 3 并发 + 60ms 间隔，与接口的既有限速口径一致）。 */
+    /**
+     * 并发跑一组任务（默认 3 并发 + 60ms 间隔，与接口的既有限速口径一致）。
+     * worker 返回 false 表示这一项命中缓存、没发请求，不必再等间隔
+     * （与 coinBook.load 的快路径一致：全命中时这一轮几乎立刻结束）。
+     */
     async function pool(tasks, worker) {
       let cursor = 0;
       const lanes = Array.from({ length: Math.min(FX_CONCURRENCY, tasks.length) }, async () => {
         while (cursor < tasks.length) {
           const task = tasks[cursor];
           cursor += 1;
-          await worker(task);
-          await fxSleep(FX_GAP);
+          const requested = await worker(task);
+          if (requested !== false) await fxSleep(FX_GAP);
         }
       });
       await Promise.all(lanes);
     }
 
-    const tasksOf = (ids) => {
+    const SIDES = ['SELL', 'BUY'];
+
+    /** 'SELL' / 'BUY' / 数组 / 空 → 要拉的方向；给不认识的值就退回两侧。 */
+    const sidesOf = (sides) => {
+      if (sides === 'SELL' || sides === 'BUY') return [sides];
+      if (Array.isArray(sides)) {
+        const pick = SIDES.filter((one) => sides.indexOf(one) >= 0);
+        if (pick.length) return pick;
+      }
+      return SIDES.slice();
+    };
+
+    const tasksOf = (ids, sides) => {
       const out = [];
+      const each = sidesOf(sides);
       ids.forEach((id) => {
-        out.push({ id, side: 'SELL' }, { id, side: 'BUY' });
+        each.forEach((one) => out.push({ id, side: one }));
       });
       return out;
     };
 
-    /** 补齐若干货币的两侧挂单（命中 10 分钟缓存就不发请求）。返回失败集合。 */
-    async function ensureMany(ids) {
+    /**
+     * 补齐若干货币的挂单（默认两侧；命中 10 分钟缓存就不发请求）。返回失败集合。
+     * 只做「货币折算成黄金」的地方传 'BUY'：那一步吃的是别人的买单，卖单那一侧用不上，
+     * 少拉一半请求。「汇率」页那种要同时看买卖两侧的地方才不传。
+     */
+    async function ensureMany(ids, sides) {
       const list = [...new Set((Array.isArray(ids) ? ids : []).map(Number).filter(Boolean))];
       const failed = [];
-      await pool(tasksOf(list), async (task) => {
+      await pool(tasksOf(list, sides), async (task) => {
+        const key = sideKey(task.id, task.side);
+        if (apiCache.fresh(key)) return false;
         try {
-          await apiCache.ensure(sideKey(task.id, task.side), loaderFor(task.id, task.side), OPTS);
+          await apiCache.ensure(key, loaderFor(task.id, task.side), OPTS);
         } catch (err) {
           if (err && err.code === 'UNAUTHORIZED') throw err;
-          failed.push(sideKey(task.id, task.side));
+          failed.push(key);
         }
+        return true;
       });
       return { failedKeys: failed, limited: false };
     }
@@ -5074,6 +5105,30 @@
       }
     }
 
+    /**
+     * 按方向补齐全币种挂单：不经过 run，不动 quotes / 进度，也不碰面板状态。
+     * 'BUY' = 卖法币换黄金（货币折金用），'SELL' = 花黄金买法币（商品成本用）。
+     */
+    const loadSides = (sides) =>
+      loadCountries('ensure').then((list) =>
+        coinBook.ensureMany(
+          fxCurrencies(list).map((one) => one.id),
+          sides
+        )
+      );
+
+    /**
+     * 同一时刻只跑一轮侧向补拉：启动预抓（BUY）与市场 / 公司 / 仓库页的按需加载（SELL）
+     * 可能同时触发，两条 3 并发链路叠起来就是 6，容易被 429。
+     * 命中缓存时这一轮几乎不耗时，排队不会拖慢谁。
+     */
+    let sidesTail = Promise.resolve();
+    const ensureSides = (sides) => {
+      const job = sidesTail.then(() => loadSides(sides));
+      sidesTail = job.catch(() => null);
+      return job;
+    };
+
     /** 首档价格：快路径逐行比对用（整档数组换了引用不等于价格变了）。 */
     const firstPrice = (levels) => (levels && levels.length ? levels[0].price : null);
 
@@ -5268,6 +5323,20 @@
         });
         return oldest;
       },
+      /**
+       * 这一屏汇率里最旧的一份挂单时间：直接读挂单簿，不依赖 quotes。
+       * 「市场」页只按需补一侧（`ensureSides`），不会跑 `run`，quotes 可能一直是空的，
+       * 用 `updatedAt` 会误报「暂无汇率」。
+       */
+      ratesAt() {
+        let oldest = 0;
+        fxCurrencies(countries || []).forEach((one) => {
+          const book = coinBook.quote(one.id);
+          if (!book || !book.at) return;
+          if (!oldest || book.at < oldest) oldest = book.at;
+        });
+        return oldest;
+      },
       get error() {
         return error;
       },
@@ -5290,6 +5359,12 @@
       refresh: () => run('refresh'),
       /** 打开面板 / 别的标签要用汇率：命中 10 分钟缓存就不发请求。 */
       ensure: () => run('ensure'),
+      /**
+       * 只补需要的方向（排队串行，同一时刻只有一轮）：
+       * 'BUY' = 卖法币换黄金（货币折金），'SELL' = 花黄金买法币（商品成本）。
+       * 徽标 / 商品定价只要一侧；两侧都要看的只有「汇率」页（走 run）。
+       */
+      ensureSides,
       /**
        * 凭据变化 / destroy：清掉展示快照与错误，别再显示「旧价格 + 没有行情数据」的混合状态。
        * 在途那一轮会自己收尾，这里不动 loading / promise。
@@ -6290,8 +6365,8 @@
   /**
    * 各国商品行情的共享缓存。
    * 面板「市场」页抓完后写进这里，游戏市场页的金价标注读它算「比全球最低贵多少」。
-   * 这里绝不主动发请求：为一个参考值把 45 个国家的市场再拉一遍不划算，
-   * 没有数据时标注就只显示本国金价。
+   * 订阅方绝不在这里发起请求：要拉行情就调 `ensure()`（转给 goodsSnapshot，按 10 分钟 TTL 判断），
+   * 且只在「确实需要商品价值」的页面出现时调（见 convert.goods），没有数据时标注只显示本国金价。
    */
   const goodsFeed = (() => {
     const listeners = new Set();
@@ -6324,6 +6399,13 @@
       publish(list) {
         markets = Array.isArray(list) ? list : [];
         notify();
+      },
+      /**
+       * 需要商品行情的页面（市场 / 公司管理 / 仓库）自己在出现时调一次：
+       * 命中 10 分钟缓存就什么都不做，过期才真正拉一轮；并发调用共享同一轮请求。
+       */
+      ensure(maxAge) {
+        return goodsSnapshot.ensure(maxAge);
       },
       /**
        * 某个商品（api#quality）的全球最低黄金单价。
@@ -6364,9 +6446,24 @@
   }
 
   /**
-   * 地区清单的唯一数据源（GET /country/regions?country_id=…），底层走 apiCache：
-   * 「市场」的领土检查、市场页的地区快捷跳转、工商面板的工业 / 税费都用这一份，
-   * 同一国家 10 分钟内只请求一次，并发调用由 apiCache 合并成同一个请求。
+   * 「全球行情还没到」时的轻提示文案（公司管理页 / 仓库弹层共用）。
+   * 商品估值要等一轮各国行情抓完（首次 10–20 秒），这期间徽标只能显示「—」，
+   * 给一行灰字说明当前是「加载中 / 加载失败 / 各国都没挂单」，成功拿到行情后返回空串。
+   */
+  function goodsHintText() {
+    if (goodsFeed.ready) return '';
+    if (goodsSnapshot.error) return '全球行情加载失败，可在插件「市场」页点「刷新行情」重试';
+    if (goodsSnapshot.checkedAt && !goodsSnapshot.loading) {
+      return '各国市场当前都没有商品挂单，暂时算不出全球最低采购价';
+    }
+    return '正在加载全球行情…（折算黄金价值，首次约 10–20 秒）';
+  }
+
+  /**
+   * 地区清单的数据源（GET /country/regions?country_id=…），底层走 apiCache：
+   * 市场页的地区快捷跳转、工商面板的工业都用这一份，同一国家 10 分钟内只请求一次，
+   * 并发调用由 apiCache 合并成同一个请求。
+   * 只判断「有没有领土」的地方走 territoryFeed（一次覆盖所有国家），不必逐国问这里。
    * 失效只有两个入口：`refresh`（绕过 TTL，失败保留旧值）与 `clear`（destroy）。
    */
   const regionFeed = (() => {
@@ -6443,13 +6540,75 @@
       atOf,
       ensure,
       refresh,
-      /** 领土已知且为空 = 流亡政府；还没查过时返回 null，由调用方决定怎么处理。 */
-      exiled(countryId) {
-        const list = get(countryId);
-        return list ? list.length === 0 : null;
-      },
       clear() {
         apiCache.invalidate(PREFIX);
+      }
+    };
+  })();
+
+  /**
+   * 各国领土数量（GET /statistics/country?statistic=regions）。
+   * 一次返回所有国家的地区数（`data[].country.id` + `data[].value`），
+   * 只判断「是否流亡政府」（value === 0）的地方一律用这一份：
+   * 逐国问 /country/regions 要几十个请求，这里只要一个。
+   * 需要地区清单本身（地区名 / 工业数据 / 快捷跳转）的地方仍走 regionFeed，两者互不替代。
+   *
+   * 没出现在响应里的国家按「有领土」处理（与逐国接口失败时一致，宁可留在主列表也不误判）：
+   * `counts()` 里查不到就当有领土，别写成「没有领土」。缓存 10 分钟，与 regionFeed 同档。
+   */
+  const territoryFeed = (() => {
+    const PATH = '/statistics/country';
+    const QUERY = '?statistic=regions';
+    const OPTS = {
+      ttl: 'regions',
+      namespace: 'territory',
+      empty: (value) => value instanceof Map && value.size === 0
+    };
+
+    const cacheKey = () => apiCache.key(PATH, { statistic: 'regions' });
+    const loader = () =>
+      apiClient.call(PATH + QUERY, { noMethodRetry: true }).then((list) => {
+        const counts = new Map();
+        (Array.isArray(list) ? list : []).forEach((item) => {
+          const country = item && item.country;
+          if (!country || country.id == null) return;
+          const value = Number(item.value);
+          counts.set(String(country.id), Number.isFinite(value) ? value : 0);
+        });
+        return counts;
+      });
+
+    /** 缓存被整体清空（换凭据 / destroy）时本轮作废：不能当成「所有国家都没有领土」。 */
+    const toMap = (entry) => {
+      if (!entry) {
+        const error = new Error('DROPPED');
+        error.code = 'DROPPED';
+        throw error;
+      }
+      return entry.value instanceof Map ? entry.value : new Map();
+    };
+
+    return {
+      /** 命中国家 id → 地区数；还没拉过 / 已过期返回 null。 */
+      counts() {
+        const key = cacheKey();
+        if (!apiCache.fresh(key)) return null;
+        const entry = apiCache.peek(key);
+        return entry && entry.value instanceof Map ? entry.value : null;
+      },
+      /** 这一份领土数据的缓存时间；没拉过返回 0（「更新于」按它算）。 */
+      at() {
+        const entry = apiCache.peek(cacheKey());
+        return entry ? entry.at : 0;
+      },
+      ensure() {
+        return apiCache.ensure(cacheKey(), loader, OPTS).then(toMap);
+      },
+      refresh() {
+        return apiCache.refresh(cacheKey(), loader, OPTS).then(toMap);
+      },
+      clear() {
+        apiCache.invalidate(PATH);
       }
     };
   })();
@@ -6513,7 +6672,7 @@
     return basis ? { price: unit * quality, unit, basis } : null;
   }
 
-  /* -------- 9.3a 全球商品行情快照：面板与自动比价共用 -------- */
+  /* -------- 9.3a 全球商品行情快照：面板与页面按需加载共用 -------- */
 
   /** 行情快照的有效期：与汇率一致（10 分钟）；自动模式据此决定什么时候重拉。 */
   const GOODS_CACHE_MS = 10 * 60 * 1000;
@@ -6526,9 +6685,10 @@
   };
 
   /**
-   * 全球商品行情快照：面板「市场」页与「商品市场自动加载比价数据」共用同一份。
-   * 统一负责抓取、并发去重、TTL 判断与过期重拉；抓完自动 publish 给 goodsFeed，
-   * 游戏市场页的金价标注据此算「比全球最低贵多少」。
+   * 全球商品行情快照：面板「市场」页与需要商品行情的页面共用同一份
+   * （市场页「比全球最低贵多少」、公司管理页产能价值、仓库页商品估值）。
+   * 统一负责抓取、并发去重、TTL 判断与过期重拉；抓完自动 publish 给 goodsFeed。
+   * 什么时候抓由调用方决定：面板挂载 / 切到本标签，或页面按需（`convert.goods` 打开且进入相关页面）。
    *
    * 订阅回调签名 (kind, payload)：
    *   reset —— 新一轮开始，entries 重建为待抓清单；
@@ -6568,21 +6728,27 @@
     };
 
     /**
-     * 领土检查：地区清单为空即流亡政府（已失去全部领土）。
-     * 只查有挂单的国家——没挂单的市场本来就不进列表，没必要多打请求。
-     * 走 regionFeed 缓存，与地区快捷跳转、工商面板共用，同一国家 10 分钟内只请求一次；
-     * 请求本身失败（超时 / 4xx / 429）才按「有领土」处理，宁可留在主列表也不误判。
+     * 领土检查：`/statistics/country?statistic=regions` 一次给出所有国家的地区数，
+     * value 为 0 即流亡政府（已失去全部领土）。整轮只问这一个接口，
+     * 不要为「有没有领土」逐国去打 /country/regions（那是几十个请求）。
+     * 读不到就全部按「有领土」处理，宁可留在主列表也不误判。
      */
-    const checkLand = async (entry) => {
-      const list = await regionFeed.ensure(entry.id);
-      entry.exiled = list.length === 0;
+    const readLand = async (mode) => {
+      try {
+        return mode === 'refresh' ? await territoryFeed.refresh() : await territoryFeed.ensure();
+      } catch (err) {
+        if (err && err.code === 'UNAUTHORIZED') throw err;
+        if (err && err.code === 'HTTP' && String(err.message) === 'HTTP_429') limited = true;
+        landFailures += 1;
+        log('领土读取失败', ((err && err.code) || 'ERROR') + ' ' + ((err && err.message) || ''));
+        return null;
+      }
     };
 
     /**
      * 凭据晚到的场景：面板可能在游戏还没发过任何接口请求时就打开了，
      * 这时先挂一次 apiClient.onAuth，等登录凭据被捕获后自动补一轮，
      * 而不是让面板停在空列表上等玩家手动点「刷新行情」。
-     * （与「商品市场自动加载比价数据」无关：那个开关只管游戏市场页的自动刷新。）
      */
     let offAuthRetry = null;
     const armAuthRetry = () => {
@@ -6627,8 +6793,9 @@
 
       promise = (async () => {
         try {
-          // 汇率与市场并行：汇率优先吃缓存，只有缓存过期才真的去拉
-          fxFeed.ensure().catch(() => null);
+          // 汇率与市场并行：商品折算用的是 rateFor（花黄金买该国货币 = 吃卖单），
+          // 所以只补 SELL 一侧；销售视图要用买单时由「市场」页自己补（见 ensureSides('BUY')）
+          fxFeed.ensureSides('SELL').catch(() => null);
           // 「刷新行情」连国家清单一起绕过页面级 TTL，否则清单刚拉过的话刷新等于没刷
           const countries = await fxFeed.loadCountries(mode === 'refresh' ? 'refresh' : 'ensure');
           if (cancelled) return;
@@ -6659,6 +6826,10 @@
           entries = list;
           progress = { done: 0, total: list.length };
           notify('reset');
+
+          // 领土整轮只问一次（/statistics/country）：读不到时 land 为空，全部按「有领土」处理
+          const land = await readLand(mode);
+          if (cancelled) return;
 
           let cursor = 0;
           const worker = async () => {
@@ -6702,21 +6873,8 @@
                 failures += 1;
               }
 
-              // 市场拉回来之后再核对领土：没挂单的国家根本不进列表，省一次请求
-              if (entry.status === 'ok' && entry.items && entry.items.size) {
-                try {
-                  await checkLand(entry);
-                } catch (err) {
-                  if (cancelled) return;
-                  if (err && err.code === 'UNAUTHORIZED') throw err;
-                  if (err && err.code === 'HTTP' && String(err.message) === 'HTTP_429') limited = true;
-                  landFailures += 1;
-                  log(
-                    '领土读取失败',
-                    entry.name + ' · ' + ((err && err.code) || 'ERROR') + ' ' + ((err && err.message) || '')
-                  );
-                }
-              }
+              // 领土已经整轮读过一次：没挂单的国家不进列表，这里只把结果贴到 entry 上
+              entry.exiled = land ? land.get(String(entry.id)) === 0 : false;
 
               progress = { done: progress.done + 1, total: progress.total };
               notify(entry.status === 'ok' ? 'entry' : 'drop', entry);
@@ -6729,8 +6887,8 @@
           );
           if (cancelled) return;
 
-          // 领土查不到不影响结果展示（这些国家按「有领土」留在主列表），只在调试日志里留个汇总
-          if (landFailures) log('领土检查部分失败', landFailures + ' 个国家按「有领土」处理');
+          // 领土查不到不影响结果展示（全部按「有领土」留在主列表），只在调试日志里留个汇总
+          if (landFailures) log('领土读取失败', '全部国家按「有领土」处理');
 
           errorAt = 0;
           checkedAt = Date.now();
@@ -6827,106 +6985,6 @@
         // 只停止继续发起新的国家，已发出且可能被别的面板共享的请求不 abort
         cancelled = true;
       }
-    };
-  })();
-
-  /* -------- 9.3b 自动比价：启动即抓、按缓存有效期自动更新 -------- */
-
-  /**
-   * 「商品市场自动加载比价数据」开关（默认关闭）。
-   * 开启后插件启动就抓一次全球汇率与商品行情，之后每分钟在本地看一次快照年龄，
-   * 超过 GOODS_CACHE_MS 才真正重拉；后台标签页不刷新，凭据没到手时等 onAuth 再补。
-   * 一轮要 45 个国家的市场 + 换汇 + 领土请求，所以默认关闭，
-   * 开启前会在「市场」页明确提示请求量与启动变慢的风险。
-   * 它只负责游戏市场页的「不打开面板也能比价」，面板本身始终会自己抓取行情。
-   */
-  const goodsAuto = (() => {
-    /** 本地检查间隔：只比时间戳，不发请求。 */
-    const CHECK_MS = 60 * 1000;
-    /** 启动后稍等再抓：先让游戏自己的首屏请求跑完，避免明显拖慢加载。 */
-    const BOOT_DELAY_MS = 3000;
-    /** 失败退避：接口异常时别每分钟都打一轮上百次请求。 */
-    const RETRY_MS = 5 * 60 * 1000;
-
-    const listeners = new Set();
-    let enabled = storage.read('autoCompare', false) === true;
-    let timer = 0;
-    let kick = 0;
-    let lastAttemptAt = 0;
-    let offAuth = null;
-
-    const notify = () => {
-      [...listeners].forEach((fn) => {
-        try {
-          fn(enabled);
-        } catch (err) {
-          warn('自动比价订阅回调异常', err);
-        }
-      });
-    };
-
-    const sync = () => {
-      if (!enabled || destroyed || !booted) return;
-      if (document.visibilityState === 'hidden') return;
-      // 凭据还没捕获到时先不动，由 apiClient.onAuth 触发一次
-      if (apiClient.state !== 'ok') return;
-      if (goodsSnapshot.loading) return;
-
-      const now = Date.now();
-      // 缓存还没过期：什么都不做（下次检查继续等）
-      if (goodsSnapshot.checkedAt && now - goodsSnapshot.checkedAt < GOODS_CACHE_MS) return;
-      // 上一轮失败过：至少隔 5 分钟再试，避免烧光额度
-      if (lastAttemptAt && now - lastAttemptAt < RETRY_MS) return;
-      lastAttemptAt = now;
-      goodsSnapshot.load();
-    };
-
-    function start(immediate) {
-      if (!enabled || destroyed) return;
-      if (!offAuth) offAuth = apiClient.onAuth(sync);
-      if (!timer) timer = window.setInterval(sync, CHECK_MS);
-      clearTimeout(kick);
-      kick = window.setTimeout(sync, immediate ? 0 : BOOT_DELAY_MS);
-    }
-
-    function stop() {
-      clearTimeout(kick);
-      clearInterval(timer);
-      kick = 0;
-      timer = 0;
-      if (offAuth) {
-        offAuth();
-        offAuth = null;
-      }
-    }
-
-    // 从后台切回来时补一次：浏览器可能已经把定时器节流了
-    on(document, 'visibilitychange', () => {
-      if (document.visibilityState === 'visible') sync();
-    });
-
-    return {
-      get enabled() {
-        return enabled;
-      },
-      setEnabled(next) {
-        const value = next === true;
-        if (value === enabled) return value;
-        enabled = value;
-        storage.write('autoCompare', value);
-        if (value) start(true);
-        else stop();
-        notify();
-        return value;
-      },
-      subscribe(fn) {
-        if (typeof fn !== 'function') return () => {};
-        listeners.add(fn);
-        return () => listeners.delete(fn);
-      },
-      start,
-      stop,
-      sync
     };
   })();
 
@@ -7212,6 +7270,15 @@
         else legendEl.textContent = SELL_LEGEND;
       };
 
+      /**
+       * 销售视图按 sellRateFor（卖法币换金，吃的是买单）折算，采购视图只用卖单；
+       * 行情快照那一轮只补了卖单侧，这里把买单侧按需补上（10 分钟缓存，命中不发请求）。
+       */
+      const ensureSellRates = () => {
+        if (mode !== 'sell') return;
+        fxFeed.ensureSides('BUY').catch(() => null);
+      };
+
       const syncMode = () => {
         modesEl.querySelectorAll('.eh-gd-mode').forEach((btn) => {
           const active = btn.dataset.mode === mode;
@@ -7225,6 +7292,7 @@
         if (mode === 'sell') {
           loadPlayer();
           loadTaxes();
+          ensureSellRates();
         }
         syncTaxHint();
       };
@@ -7369,7 +7437,7 @@
         ctx.ui.reposition();
       };
 
-      // 行情与状态全部来自共享快照：面板关着时「商品市场自动加载比价数据」也会用它抓
+      // 行情与状态全部来自共享快照：面板关着时，别的页面也会按需用它抓同一份
       let alive = true;
 
       const setStatus = (text, tone) => {
@@ -7427,7 +7495,9 @@
           return;
         }
 
-        const fxNote = fxFeed.updatedAt ? ' · 汇率 ' + formatClock(fxFeed.updatedAt) : ' · 暂无汇率';
+        // 本页只按需补汇率（不跑 fxFeed.run，quotes 常是空的），所以直接读挂单簿的时间
+        const fxAt = fxFeed.ratesAt();
+        const fxNote = fxAt ? ' · 汇率 ' + formatClock(fxAt) : ' · 暂无汇率';
         const exiledCount = snap.entries.filter((entry) => entry.exiled).length;
         const exileNote = exiledCount ? `（含 ${exiledCount} 个流亡政府）` : '';
         const suffix = snap.failures
@@ -7733,7 +7803,7 @@
 
       /**
        * 抓一轮行情。状态、进度与结果都在 goodsSnapshot 里：
-       * 「商品市场自动加载比价数据」可能已经在抓，这里直接复用同一轮请求。
+       * 别的页面可能已经在抓，这里直接复用同一轮请求。
        */
       const load = () => {
         if (!alive) return;
@@ -7742,6 +7812,7 @@
         if (mode === 'sell') {
           loadPlayer();
           loadTaxes(true);
+          ensureSellRates();
         }
         // 面板上的按钮：绕过 TTL 重抓（失败保留旧值），不是「清缓存」
         goodsSnapshot.refresh();
@@ -7811,7 +7882,7 @@
       });
       // 位置变化由 playerFeed 统一推送：别的页面读到新位置时，这里立刻换配色
       const offPlayer = playerFeed.watch(applyHere);
-      // 面板自己做主：有新鲜快照就直接复用，否则拉一轮。与「商品市场自动加载比价数据」无关
+      // 面板自己做主：有新鲜快照就直接复用，否则拉一轮。与页面上的开关无关
       goodsSnapshot.ensure(GOODS_CACHE_MS);
 
       // 每次显示本标签：重读一次所在国（10 秒过期才真请求），快照过期则补一轮。
@@ -7830,6 +7901,121 @@
       });
     }
   });
+
+  /* -------- 9.3c 金价换算开关：主开关 + 分项、启动预抓汇率 -------- */
+
+  /**
+   * 金价换算的三个开关（设置页「功能开关」）：
+   *  - master「使用金价换算」：总开关，同时决定游戏启动时是否预抓一次汇率。
+   *    打开后工作页 / 公司管理页 / 银行页的货币折金才有报价可用；关掉后所有标注都不画。
+   *  - goods「商品换算为金价」：进市场页 / 公司管理页 / 仓库弹层时按需加载全球商品行情，
+   *    用于「比全球最低贵多少」、产能价值、成本 / 净收益、仓库分类与商品订单估值。
+   *  - assets「仓库页计算资产」：仓库弹层的总资产块。货币 / 挂单 / 建筑只要汇率，
+   *    商品部分仍取决于 goods——关掉 goods 也能单独算资产（商品项按 0 计入并在悬浮说明里点名）。
+   *
+   * 主开关沿用旧键 `marketBadge`：老用户原来关掉的「显示金价换算」，升级后仍是关闭。
+   * 分项默认全开。这里只管「显示不显示 / 要不要去加载」，抓取仍交给 goodsSnapshot 与 fxFeed。
+   */
+  const convert = (() => {
+    const KEY_MASTER = 'marketBadge';
+    const KEY_GOODS = 'convertGoods';
+    const KEY_ASSETS = 'convertAssets';
+    let master = storage.read(KEY_MASTER, true) !== false;
+    let goods = storage.read(KEY_GOODS, true) !== false;
+    let assets = storage.read(KEY_ASSETS, true) !== false;
+
+    return {
+      get master() {
+        return master;
+      },
+      get goods() {
+        return goods;
+      },
+      get assets() {
+        return assets;
+      },
+      setMaster(next) {
+        const value = next === true;
+        if (value === master) return;
+        master = value;
+        storage.write(KEY_MASTER, value);
+      },
+      setGoods(next) {
+        const value = next === true;
+        if (value === goods) return;
+        goods = value;
+        storage.write(KEY_GOODS, value);
+      },
+      setAssets(next) {
+        const value = next === true;
+        if (value === assets) return;
+        assets = value;
+        storage.write(KEY_ASSETS, value);
+      },
+      /** 「清除本地设置」（storage.clear() 之后）：三项回到默认，全开。 */
+      reset() {
+        master = true;
+        goods = true;
+        assets = true;
+        storage.write(KEY_MASTER, true);
+        storage.write(KEY_GOODS, true);
+        storage.write(KEY_ASSETS, true);
+      }
+    };
+  })();
+
+  /**
+   * 「使用金价换算」打开时，游戏启动就预抓一次汇率——只抓「卖法币换黄金」的买单那一侧。
+   * 页面上的金价标注（工作页 / 工资 / 银行 / 仓库货币）算的都是「货币能换多少金」，
+   * 吃的是别人的买单，卖单侧（花黄金买法币）用不上，没必要一起拉。
+   * 只发这一轮：之后各模块按 10 分钟 TTL 在需要时自己补拉，这里不轮询、不常驻定时器。
+   * 商品行情不在这里抓——它按页面按需加载（见各模块里的 goodsFeed.ensure 调用点）。
+   */
+  const fxAuto = (() => {
+    /** 启动后稍等再抓：先让游戏自己的首屏请求跑完，避免明显拖慢加载。 */
+    const BOOT_DELAY_MS = 3000;
+    let timer = 0;
+    let offAuth = null;
+
+    const run = () => {
+      if (destroyed || !convert.master) return;
+      // 凭据还没捕获到：等 apiClient.onAuth 补一次，不自己重试
+      if (apiClient.state !== 'ok') {
+        if (!offAuth) {
+          offAuth = apiClient.onAuth(() => {
+            if (offAuth) {
+              offAuth();
+              offAuth = null;
+            }
+            if (convert.master && !destroyed) fxFeed.ensureSides('BUY').catch(() => null);
+          });
+        }
+        return;
+      }
+      // 只预抓「卖法币换黄金」的买单：页面上的金价标注都只吃这一侧，
+      // 另一侧（花黄金买法币）由商品行情定价与「汇率」页按需补
+      fxFeed.ensureSides('BUY').catch(() => null);
+    };
+
+    return {
+      /** 启动 / 重新打开主开关时调用：命中 10 分钟缓存时这一轮几乎不发请求。 */
+      kick() {
+        if (!convert.master || destroyed || !booted || timer) return;
+        timer = window.setTimeout(() => {
+          timer = 0;
+          run();
+        }, BOOT_DELAY_MS);
+      },
+      stop() {
+        clearTimeout(timer);
+        timer = 0;
+        if (offAuth) {
+          offAuth();
+          offAuth = null;
+        }
+      }
+    };
+  })();
 
   /* -------- 9.4 商品市场列表金价标注 -------- */
 
@@ -7863,7 +8049,6 @@
     /** 上架表单底部那行的标签；数值是它的下一个兄弟节点。 */
     const GROSS_LABEL = '实收金额';
 
-    let enabled = storage.read('marketBadge', true) !== false;
     let running = false;
     let observer = null;
     let timer = 0;
@@ -8030,7 +8215,7 @@
      * selling=true 走买单（你把手里的法币卖成黄金），false 走卖单（你花黄金买法币）。
      * 数据直接读 coinBook（与「汇率」面板共用同一套 key）：
      *  - 命中 10 分钟缓存：直接用；
-     *  - 已过期：先拿旧值顶上，同时补一次请求（按币种节流，买卖两个方向共用一次 ensureMany）；
+     *  - 已过期：先拿旧值顶上，同时补一次请求（按「币种 + 方向」各自节流，只拉这一侧）；
      *  - 完全没有：补一次请求，这一轮先不画。
      */
     const RATE_KICK_MS = 60 * 1000;
@@ -8047,10 +8232,11 @@
       if (apiClient.state !== 'ok') return entry ? priceOf(entry) : undefined;
 
       const now = Date.now();
-      if (now < (rateKick.get(id) || 0)) return entry ? priceOf(entry) : undefined;
-      rateKick.set(id, now + RATE_KICK_MS);
-      coinBook.ensureMany([id]).then(schedule, (err) => {
-        rateKick.set(id, Date.now() + RATE_RETRY_MS);
+      const kickKey = id + ':' + transaction;
+      if (now < (rateKick.get(kickKey) || 0)) return entry ? priceOf(entry) : undefined;
+      rateKick.set(kickKey, now + RATE_KICK_MS);
+      coinBook.ensureMany([id], transaction).then(schedule, (err) => {
+        rateKick.set(kickKey, Date.now() + RATE_RETRY_MS);
         log('市场金价：换汇挂单补拉失败', (err && err.code) || (err && err.message) || err);
         schedule();
       });
@@ -8060,8 +8246,17 @@
     /** 返回售价（黄金/单位货币）；null = 没有挂单；undefined = 正在取或刚失败，先不画。 */
     const rateOf = (id) => goldRateOf(id, false);
 
+    /**
+     * 「比全球最低贵多少」要用全球行情：只在「商品换算为金价」打开时按需拉一轮，
+     * 命中 10 分钟缓存就什么都不做；关掉时本页只算本国折算价，一个请求都不多发。
+     */
+    const ensureMarkets = () => {
+      if (!convert.goods) return;
+      goodsFeed.ensure(GOODS_CACHE_MS);
+    };
+
     function paint(info) {
-      if (!running || !enabled) return;
+      if (!running || !convert.master) return;
       if (info.host.closest('[' + ATTR + ']')) return;
 
       const id = currencyIdOf(info.code);
@@ -8084,8 +8279,9 @@
       }
 
       const gold = info.price * rate;
-      // 全球最低价来自面板「市场」页抓过的行情，没有数据就只显示本国折算价
-      const best = goodsFeed.bestGold(itemKeyOf(info.row));
+      // 全球最低价来自共享的全球行情（面板「市场」页或本页按需抓的那一轮）；
+      // 没开「商品换算为金价」时不做全球比价，只显示本国折算价
+      const best = convert.goods ? goodsFeed.bestGold(itemKeyOf(info.row)) : null;
       const diff = best ? gold - best.gold : 0;
 
       let title =
@@ -8103,8 +8299,8 @@
           Math.abs(diff) <= best.gold * 0.005
             ? '，本行即全球最低'
             : '，本行' + (diff > 0 ? '贵 ' : '便宜 ') + fxGold(Math.abs(diff)) + ' 金';
-      } else if (!goodsFeed.ready) {
-        title += '；在面板「市场」页抓取一次行情后，会显示与全球最低价的对比';
+      } else if (convert.goods && !goodsFeed.ready) {
+        title += '；全球行情还没加载完，稍等会自动补上「与全球最低价的对比」';
       }
 
       paintBadge(
@@ -8203,7 +8399,7 @@
 
     /** 实收金额是「卖币所得」，折算时走买单方向（卖币换金），与列表行的买币口径相反。 */
     function paintGross() {
-      if (!running || !enabled) return;
+      if (!running || !convert.master) return;
       const gross = readGross();
       if (!gross) {
         // 面板收起 / 还没渲染：等它出现时再补（页面静止时由热身重试盯着）
@@ -8474,7 +8670,7 @@
     }
 
     function start() {
-      if (running || !enabled || !document.body || !routeIsMarket()) return;
+      if (running || !convert.master || !document.body || !routeIsMarket()) return;
       running = true;
       credentialTries = 0;
       playerAsked = false;
@@ -8486,6 +8682,7 @@
       if (!idleTimer) {
         idleTimer = setInterval(() => {
           if (!running || document.visibilityState !== 'visible') return;
+          ensureMarkets();
           schedule();
         }, IDLE_SCAN_MS);
       }
@@ -8503,8 +8700,8 @@
           if (running) schedule();
         });
       }
-      // 「商品市场自动加载比价数据」开启时，市场页自己也要保证行情新鲜：过期就补一轮
-      goodsAuto.sync();
+      // 本页要用「全球最低价」比价：行情过期就按需补一轮（10 分钟 TTL，命中缓存不发请求）
+      ensureMarkets();
       // 上架面板按「所在国家」的本币计价：进页面时确保拿到（有缓存就不再请求）
       playerFeed.ensure().then(
         () => {
@@ -8555,7 +8752,7 @@
     /** 开关和路由都走这里：不在商品市场页就不挂观察器，避免误标别的页面。 */
     function sync() {
       log('市场金价标注', routeIsMarket() ? '进入商品市场页' : '不在商品市场页');
-      if (!enabled || !booted || destroyed) {
+      if (!convert.master || !booted || destroyed) {
         stop();
         return;
       }
@@ -8587,17 +8784,6 @@
     });
 
     return {
-      get enabled() {
-        return enabled;
-      },
-      setEnabled(next) {
-        const value = next === true;
-        if (value === enabled) return value;
-        enabled = value;
-        storage.write('marketBadge', value);
-        sync();
-        return value;
-      },
       start,
       stop,
       sync
@@ -8618,7 +8804,7 @@
    * 数据：工资金额与货币代码直接读页面文本（「税后工资 · 每班 18 ARS」），
    * 代码 → id 走国家清单（fxFeed.ensureCountries），汇率用「卖法币换金」的买单方向
    * （coinBook 'BUY'），与商品销售、税费折金同一口径；不额外请求别的接口。
-   * 开关跟随设置页的「显示金价换算」（与 marketBadge 同一个选项）。
+   * 开关跟随设置页的「使用金价换算」主开关（只用到汇率，不依赖商品行情）。
    */
   const workGold = (() => {
     const ATTR = 'data-eh-work-gold';
@@ -8780,7 +8966,7 @@
       const now = Date.now();
       if (now < rateKickUntil) return entry ? priceOf(entry) : undefined;
       rateKickUntil = now + RATE_KICK_MS;
-      coinBook.ensureMany([id]).then(schedule, (err) => {
+      coinBook.ensureMany([id], 'BUY').then(schedule, (err) => {
         rateKickUntil = Date.now() + RATE_RETRY_MS;
         log('工作页折金：换汇买单补拉失败', (err && err.code) || (err && err.message) || err);
         schedule();
@@ -8914,7 +9100,7 @@
     }
 
     function start() {
-      if (running || !marketBadge.enabled || !document.body || !routeIsWork()) return;
+      if (running || !convert.master || !document.body || !routeIsWork()) return;
       running = true;
       warmTries = 0;
       scope = null;
@@ -8961,7 +9147,7 @@
 
     /** 开关和路由都走这里：不在工作页就不挂观察器，避免误标别的页面。 */
     function sync() {
-      if (!marketBadge.enabled || !booted || destroyed) {
+      if (!convert.master || !booted || destroyed) {
         stop();
         return;
       }
@@ -9009,14 +9195,14 @@
    *    （pointer-events:none，点击仍落到按钮自己的改薪逻辑）——这两个数字都在按钮内部，
    *    放到「实得」下面会被误读成税后金额；
    *  - 注入前先查重、写内容前先比对 key，React 重渲染后自动补回；
-   *  - 离开页面 / 关掉「显示金价换算」/ destroy() 时全部移除，观察器与订阅一起断开；
+   *  - 离开页面 / 关掉对应的换算开关 / destroy() 时全部移除，观察器与订阅一起断开；
    *  - 认不出币种、拿不到汇率、没有凭据时静默跳过，不循环重试。
    *
    * 数据：金额与货币代码读页面文本（行按钮的 aria-label「修改工资 · 10 CNY」、表头那句），
    * 代码 → id 走国家清单（fxFeed.ensureCountries，页面级 apiCache 条目）。
    * 口径：**用黄金买这笔法币要花多少**，吃别人的卖单（coinBook 的 SELL 方向 = fxFeed.rateFor），
    * 与「商品采购」一致；工资按每天计（表头本来就写「每天」）。
-   * 开关跟随设置页的「显示金价换算」（与 marketBadge / workGold 同一个选项）。
+   * 开关跟随设置页的「使用金价换算」主开关（只用到汇率，不依赖商品行情）。
    */
   const wageGold = (() => {
     const ATTR = 'data-eh-wage-gold';
@@ -9117,7 +9303,7 @@
       const now = Date.now();
       if (now < (rateKick.get(id) || 0)) return entry ? priceOf(entry) : undefined;
       rateKick.set(id, now + RATE_KICK_MS);
-      coinBook.ensureMany([id]).then(schedule, (err) => {
+      coinBook.ensureMany([id], 'SELL').then(schedule, (err) => {
         rateKick.set(id, Date.now() + RATE_RETRY_MS);
         log('工资折金：换汇卖单补拉失败', (err && err.code) || (err && err.message) || err);
         schedule();
@@ -9396,7 +9582,7 @@
     }
 
     function start() {
-      if (running || !marketBadge.enabled || !document.body || !routeIsFactory()) return;
+      if (running || !convert.master || !document.body || !routeIsFactory()) return;
       running = true;
       warmTries = 0;
       ensureCurrencyMap();
@@ -9441,7 +9627,7 @@
 
     /** 开关和路由都走这里：不在公司管理页就不挂观察器，避免误标别的页面。 */
     function sync() {
-      if (!marketBadge.enabled || !booted || destroyed) {
+      if (!convert.master || !booted || destroyed) {
         stop();
         return;
       }
@@ -9513,15 +9699,14 @@
    *
    * 口径：产量 / 消耗 × 该商品的**全球最低采购价**（各国市场最低卖单价 × 用黄金换该国货币的
    * 最优价），与面板「市场」页的「采购」列同一口径。游戏没有「全球最低价」接口，这份数据只能是
-   * goodsSnapshot 已经抓过的那一轮（面板「市场」页 / 「商品市场自动加载比价数据」，10 分钟）。
-   * 没有行情时不编造价格：显示灰色「价值 —」/「成本 —」/「净收益 —」，悬浮说明里告诉玩家
-   * 去哪儿加载；本模块不发请求。
+   * goodsSnapshot 已经抓过的那一轮（面板「市场」页，或本页按需触发，10 分钟）。
+   * 没有行情时不编造价格：显示灰色「价值 —」/「成本 —」/「净收益 —」，悬浮说明里说清原因。
    *
    * 规则同市场页 / 工资折金标注（AGENTS.md 硬约束 3 的白名单）：
    *  - 只追加自己的只读节点（data-eh-factory-value），挂在游戏文本的**兄弟位置**或行内末尾
    *    （不进 <b> 内部），不改游戏原有节点、文本、按钮与事件；
    *  - 注入前先查重、写内容前先比对 key，React 重渲染后自动补回；
-   *  - 离开页面 / 关掉「显示金价换算」/ destroy() 时全部移除，观察器与订阅一起断开。
+   *  - 离开页面 / 关掉「商品换算为金价」/ destroy() 时全部移除，观察器与订阅一起断开。
    *
    * 数据：产量与产物名读页面文本（产量行「+35 谷物」、产物图标 alt），品质读
    * `[aria-label="品质 2/5"]`；原料（谷物 / 铁 / 燃料 / 钛）按无品质挂单（#0）算，
@@ -9551,6 +9736,14 @@
     /** 塞进「+53 食物」行内时用：同一行右侧，不另起一行。 */
     const INLINE_STYLE = BASE_STYLE + 'margin-left:4px;font-size:11px;';
 
+    /** 「正在加载全球行情」那行灰字的标记与样式（整行居中，只读）。 */
+    const HINT_ATTR = 'data-eh-factory-hint';
+    const HINT_STYLE =
+      'display:block;margin-top:6px;text-align:center;pointer-events:none;' +
+      'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",' +
+      '"Microsoft YaHei",sans-serif;font-size:10.5px;font-weight:400;line-height:1.4;' +
+      'letter-spacing:0;color:#8a97a8;white-space:normal;';
+
     /** 原料没有品质档（挂单 key 固定 #0）；成品按公司品质取 Q 档。 */
     const MATERIAL_APIS = new Set();
     GOODS_GROUPS.forEach((group) => {
@@ -9567,6 +9760,12 @@
     let offRates = null;
     /** 已在调试日志里报过「没有行情」的商品，避免每轮重扫反复刷屏。 */
     const missingLogged = new Set();
+
+    /** 「商品换算为金价」打开时按需拉一轮全球行情：命中 10 分钟缓存就什么都不做。 */
+    const ensureMarkets = () => {
+      if (!convert.goods) return;
+      goodsFeed.ensure(GOODS_CACHE_MS);
+    };
 
     /**
      * 只在公司管理页标注；别的页面出现同样的产量文案也不碰。
@@ -9824,10 +10023,7 @@
 
     function noDataTitle(name) {
       if (!goodsFeed.ready) {
-        return (
-          '还没有全球行情：打开插件面板「市场」页点一次「刷新行情」，' +
-          '或在设置里开启「商品市场自动加载比价数据」'
-        );
+        return '还没有全球行情：正在按需加载，稍等片刻；也可以打开面板「市场」页手动刷新一次';
       }
       return '各国市场当前都没有 ' + name + ' 的挂单，算不出全球最低采购价';
     }
@@ -9963,11 +10159,39 @@
       rightBadge.style.width = (base + Math.max(0, b - a)).toFixed(1) + 'px';
     }
 
+    /**
+     * 行情还没到时在产量卡末尾补一行灰字：告诉玩家「是在加载」而不是「算不出来」。
+     * 行情到位 / 加载失败 / 各国都没挂单时文案跟着变，拿到行情即整行移除。
+     * 只读节点（`data-eh-factory-hint`），挂在产量列末尾，不插进任何游戏文本里。
+     */
+    function paintHint(yieldInfo) {
+      const col = yieldInfo && yieldInfo.line ? yieldInfo.line.parentElement : null;
+      const text = col ? goodsHintText() : '';
+      const old = document.body ? document.querySelector('[' + HINT_ATTR + ']') : null;
+      if (!text) {
+        if (old) old.remove();
+        return null;
+      }
+      let node = old;
+      if (!node) {
+        node = document.createElement('div');
+        node.setAttribute(HINT_ATTR, '');
+        node.style.cssText = HINT_STYLE;
+        col.appendChild(node);
+      } else if (node.parentElement !== col) {
+        // SPA 重渲染换了容器：跟着产量卡走
+        col.appendChild(node);
+      }
+      if (node.textContent !== text) node.textContent = text;
+      return node;
+    }
+
     function paintAll() {
       if (!running || !document.body) return;
       const live = new Set();
 
       const yieldInfo = readYield();
+      paintHint(yieldInfo);
       if (yieldInfo) {
         const intake = readIntake(yieldInfo);
         // 有配方输入：产值收到「+53 食物」右边（同一行），成本留在「消耗 …」行内，
@@ -10047,16 +10271,19 @@
     }
 
     function start() {
-      if (running || !marketBadge.enabled || !document.body || !routeIsFactory()) return;
+      if (running || !convert.master || !convert.goods || !document.body || !routeIsFactory()) return;
       running = true;
       warmTries = 0;
       if (!idleTimer) {
         idleTimer = setInterval(() => {
           if (!running || document.visibilityState !== 'visible') return;
+          ensureMarkets();
           schedule();
         }, IDLE_SCAN_MS);
       }
-      // 面板「市场」页抓到新行情 / 汇率更新后，这里立刻重算；都只是本地重绘
+      // 产能价值要用全球最低采购价：进入本页时按需拉一轮（10 分钟 TTL，命中缓存不发请求）
+      ensureMarkets();
+      // 共享行情 / 汇率更新后这里立刻重算；都只是本地重绘
       if (!offMarkets) {
         offMarkets = goodsFeed.subscribe(() => {
           if (running) schedule();
@@ -10097,13 +10324,14 @@
       idleTimer = 0;
       warmTimer = 0;
       warmTries = 0;
-      // 只删自己加的徽标，游戏原有节点一个不动
+      // 只删自己加的徽标与提示，游戏原有节点一个不动
       document.querySelectorAll('[' + ATTR + ']').forEach((node) => node.remove());
+      document.querySelectorAll('[' + HINT_ATTR + ']').forEach((node) => node.remove());
     }
 
     /** 开关和路由都走这里：不在公司管理页就不挂观察器，避免误标别的页面。 */
     function sync() {
-      if (!marketBadge.enabled || !booted || destroyed) {
+      if (!convert.master || !convert.goods || !booted || destroyed) {
         stop();
         return;
       }
@@ -10399,7 +10627,7 @@
     function ensureData() {
       if (!running || !countryId) return;
       const id = countryId;
-      // 与商品比价的领土检查、工商面板共用一份地区缓存：同一国家 10 分钟内只请求一次
+      // 与工商面板共用一份地区缓存：同一国家 10 分钟内只请求一次
       const cached = regionFeed.get(id);
       if (cached) {
         if (list !== cached) {
@@ -10680,6 +10908,13 @@
     const LINE_STYLE = 'display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;';
     const FIGURE_STYLE =
       'display:inline-flex;align-items:center;gap:2px;white-space:nowrap;cursor:help;line-height:1.3;';
+    /** 「正在加载全球行情」那行灰字（与公司管理页同一套文案）：标记 + 样式。 */
+    const HINT_ATTR = 'data-eh-storage-hint';
+    const HINT_STYLE =
+      'margin:6px 0 0;text-align:center;pointer-events:none;font-family:-apple-system,' +
+      'BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;' +
+      'font-size:10.5px;font-weight:400;line-height:1.4;letter-spacing:0;color:#8a97a8;' +
+      'white-space:normal;';
     /** 「价值 / 仓库商品价值」用偏冷的浅灰，跟后面的金色数字分开，免得糊成一片。 */
     const LABEL_COLOR = '#93a1b5';
     const MUTED_COLOR = '#8a97a8';
@@ -10701,6 +10936,12 @@
     let pendingNoFetch = false;
     /** 已在调试日志里报过「没有行情」的物品，避免每轮重扫刷屏。 */
     const missingLogged = new Set();
+
+    /** 「商品换算为金价」打开时按需拉一轮全球行情：命中 10 分钟缓存就什么都不做。 */
+    const ensureMarkets = () => {
+      if (!convert.goods) return;
+      goodsFeed.ensure(GOODS_CACHE_MS);
+    };
 
     /** 当前仓库的库存接口状态：key 变化（切换个人 / 国库 / 集团）就整份作废。 */
     let invKey = '';
@@ -11682,10 +11923,7 @@
 
     function noDataTitle() {
       if (!goodsFeed.ready) {
-        return (
-          '还没有全球行情：打开插件面板「市场」页点一次「刷新行情」，' +
-          '或在设置里开启「商品市场自动加载比价数据」'
-        );
+        return '还没有全球行情：正在按需加载，稍等片刻；也可以打开面板「市场」页手动刷新一次';
       }
       return '各国市场当前都没有这些物品的挂单，算不出全球最低采购价';
     }
@@ -11891,23 +12129,40 @@
 
     /** 未加载的项按 0 计入总资产，说明里点名，别让数字看着像已经算全了。 */
     function assetsTitle(sum, wallet, orders, sells, buildings) {
-      const goods = sum && sum.pricedQty ? goldText(sum.total) + ' 金' : '还没读到（按 0 计）';
-      const listed = sells ? goldText(sells.total) + ' 金' : '还没读到（按 0 计）';
+      const goodsOn = convert.goods;
+      const offNote = '未计入（未开启「商品换算为金价」）';
+      const goods = !goodsOn
+        ? offNote
+        : sum && sum.pricedQty
+          ? goldText(sum.total) + ' 金'
+          : '还没读到（按 0 计）';
+      const listed = !goodsOn
+        ? offNote
+        : sells
+          ? goldText(sells.total) + ' 金'
+          : '还没读到（按 0 计）';
       const money = wallet.ready ? goldText(wallet.total) + ' 金' : '还没读到（按 0 计）';
       const market = orders ? goldText(orders.total) + ' 金' : '还没读到（按 0 计）';
       const built = buildings ? goldText(buildings.total) + ' 金' : '还没读到（按 0 计）';
       const assets =
-        (sum && sum.pricedQty ? sum.total : 0) +
+        (goodsOn && sum && sum.pricedQty ? sum.total : 0) +
         (sells ? sells.total : 0) +
         wallet.total +
         (orders ? orders.total : 0) +
         (buildings ? buildings.total : 0);
       const notes = [];
-      if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
-      if (!sells) {
-        notes.push('* 商品市场卖单还没读到，按 0 计入');
-      } else if (sells.unpricedQty || sells.unknownQty) {
-        notes.push('* 另有 ' + (sells.unpricedQty + sells.unknownQty) + ' 件挂单商品没有可比的全球挂单价，未计入');
+      if (!goodsOn) {
+        // 关掉「商品换算为金价」时这两项本来就不算：一句话点名，不再分别报「还没读到」
+        notes.push('* 未开启「商品换算为金价」：仓库商品与商品市场订单没有计入总资产');
+      } else {
+        if (!sum || !sum.pricedQty) notes.push('* 仓库商品还没读到，按 0 计入');
+        if (!sells) {
+          notes.push('* 商品市场卖单还没读到，按 0 计入');
+        } else if (sells.unpricedQty || sells.unknownQty) {
+          notes.push(
+            '* 另有 ' + (sells.unpricedQty + sells.unknownQty) + ' 件挂单商品没有可比的全球挂单价，未计入'
+          );
+        }
       }
       if (!wallet.ready) {
         const name = wallet.label && wallet.label !== '钱包' ? wallet.label : '钱包余额';
@@ -11971,16 +12226,18 @@
         : null;
 
       // 商品市场订单：只算当前页面所属账号 / 集团 / 国家挂出去还没卖掉的货，
-      // 价值按「件数 × 全球最低采购价」重算，不读挂单自己的报价
-      const sellList = ownSells(src);
-      const sells = currentSellSum(src, sellList);
+      // 价值按「件数 × 全球最低采购价」重算，不读挂单自己的报价。
+      // 关掉「商品换算为金价」时没有全球最低价可用，这两项整块不计入（也不去拉卖单列表）
+      const goodsOn = convert.goods;
+      const sellList = goodsOn ? ownSells(src) : null;
+      const sells = goodsOn ? currentSellSum(src, sellList) : null;
 
       // 公司建筑：只算当前页面所属账号 / 集团 / 国家名下的公司，价值只看品质
       const companyList = currentCompanies(src);
       const buildings = currentCompanySum(src, companyList);
 
-      const goodsTotal = sum && sum.pricedQty ? sum.total : 0;
-      const goodsPartial = Boolean(sum && (sum.unpricedQty || sum.unknownQty));
+      const goodsTotal = goodsOn && sum && sum.pricedQty ? sum.total : 0;
+      const goodsPartial = goodsOn ? Boolean(sum && (sum.unpricedQty || sum.unknownQty)) : false;
       const sellsPartial = Boolean(
         sells && (sells.unpricedQty || sells.unknownQty || (sellEntry && sellEntry.partial))
       );
@@ -11994,6 +12251,7 @@
         (orders ? orders.total : 0) +
         (buildings ? buildings.total : 0);
       const assetsPartial =
+        !goodsOn ||
         goodsPartial ||
         sellsPartial ||
         moneyPartial ||
@@ -12007,6 +12265,7 @@
 
       const key = [
         'ok',
+        goodsOn ? 1 : 0,
         assets,
         assetsPartial ? 1 : 0,
         sum ? sum.total + 'x' + sum.units + 'x' + sum.pricedQty : 'pending',
@@ -12031,12 +12290,16 @@
       row.setAttribute('data-key', key);
       row.textContent = '';
 
-      const goodsTitle =
-        sum && sum.pricedQty
+      const goodsTitle = !goodsOn
+        ? '未开启「商品换算为金价」，仓库商品没有计入总资产'
+        : sum && sum.pricedQty
           ? totalTitle(sum)
           : sum && !sum.units
             ? '仓库里目前没有物品'
             : pendingReason();
+      const sellsTitle = goodsOn
+        ? sellTitle(src, sellList, sells)
+        : '未开启「商品换算为金价」，算不出全球最低采购价，商品市场订单没有计入总资产';
 
       // 四行：总资产 / 商品（仓库 + 商品市场订单）/ 货币（持有 + 货币挂单）/ 公司建筑
       const lineOf = (figures) => {
@@ -12053,8 +12316,8 @@
       );
       row.appendChild(
         lineOf([
-          buildFigure('仓库商品价值', sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle),
-          buildFigure('商品市场订单', sells ? sells.total : null, sellsPartial, sellTitle(src, sellList, sells))
+          buildFigure('仓库商品价值', goodsOn && sum && sum.pricedQty ? sum.total : null, goodsPartial, goodsTitle),
+          buildFigure('商品市场订单', sells ? sells.total : null, sellsPartial, sellsTitle)
         ])
       );
       row.appendChild(
@@ -12089,34 +12352,74 @@
       );
     }
 
+    /**
+     * 行情还没到时在容量块下面补一行灰字（与公司管理页同一套文案）：
+     * 商品类数字此刻只能显示「—」，先说清是在加载，抓完自动消失。
+     * 关掉「商品换算为金价」时不提示——那时本来就不算商品价值。
+     */
+    function paintHint() {
+      const hero = storageHero();
+      const text = convert.goods && hero ? goodsHintText() : '';
+      const old = document.body ? document.body.querySelector('[' + HINT_ATTR + ']') : null;
+      const block = hero ? totalBlock(hero) : null;
+      if (!text || !block) {
+        if (old) old.remove();
+        return null;
+      }
+      // 排在总计行后面（总计行是后插的，这里每次按实际位置对齐）
+      const row = block.nextElementSibling;
+      const slot = row && row.hasAttribute(TOTAL_ATTR) ? row : block;
+      let node = old;
+      if (!node) {
+        node = document.createElement('div');
+        node.setAttribute(HINT_ATTR, '');
+        node.style.cssText = HINT_STYLE;
+        slot.insertAdjacentElement('afterend', node);
+      } else if (node.previousElementSibling !== slot) {
+        slot.insertAdjacentElement('afterend', node);
+      }
+      if (node.textContent !== text) node.textContent = text;
+      return node;
+    }
+
     /** allowFetch=false 的那一轮（页面静止重扫）不请求库存，只按缓存重算。 */
     function paintAll(allowFetch) {
       if (!running || !document.body) return;
       const live = new Set();
       const liveTotal = new Set();
       const root = storageBody();
+      paintHint();
 
       if (root) {
         const src = currentSource();
         ensureInventory(src, allowFetch !== false);
-        ensureOrders(allowFetch !== false);
-        ensureSells(allowFetch !== false);
-        ensureCompanies(src, allowFetch !== false);
+        // 商品估值要全球行情：只在「商品换算为金价」打开时按需拉一轮（10 分钟 TTL）
+        if (convert.goods) ensureMarkets();
+        if (convert.assets) {
+          ensureOrders(allowFetch !== false);
+          ensureCompanies(src, allowFetch !== false);
+          // 商品市场订单的估值 = 件数 × 全球最低采购价，没有行情时算不出来，不必白拉列表
+          if (convert.goods) ensureSells(allowFetch !== false);
+        }
 
         const data =
           invEntry && invEntry.value && typeof invEntry.value === 'object' ? invEntry.value : null;
-        const sum = currentSum(data);
+        // 关掉「商品换算为金价」时没有单价可用，别白算一遍（也就不必按「暂无行情」刷日志）
+        const sum = convert.goods ? currentSum(data) : null;
 
-        readGroups(root).forEach((group) => {
-          const type = TYPE_BY_TITLE[group.title];
-          if (!type) return;
-          const value = sum ? sum.groups[type] : null;
-          // 接口里没有这一类的堆时不留占位（页面本来也不会有空分组）
-          if (sum && (!value || !value.stacks)) return;
-          paintGroupBadge(group, value, live);
-        });
+        // 分类徽标是纯商品折金：关掉「商品换算为金价」就整块不画
+        if (convert.goods) {
+          readGroups(root).forEach((group) => {
+            const type = TYPE_BY_TITLE[group.title];
+            if (!type) return;
+            const value = sum ? sum.groups[type] : null;
+            // 接口里没有这一类的堆时不留占位（页面本来也不会有空分组）
+            if (sum && (!value || !value.stacks)) return;
+            paintGroupBadge(group, value, live);
+          });
+        }
 
-        paintTotal(root, sum, liveTotal, allowFetch !== false, src, data);
+        if (convert.assets) paintTotal(root, sum, liveTotal, allowFetch !== false, src, data);
       }
 
       // 分组被筛选掉 / 弹层关掉时留下的残留，只删自己的节点
@@ -12168,7 +12471,8 @@
     }
 
     function start() {
-      if (running || !marketBadge.enabled || !booted || destroyed || !document.body) return;
+      if (running || !convert.master || !booted || destroyed || !document.body) return;
+      if (!convert.goods && !convert.assets) return;
       running = true;
       if (!idleTimer) {
         idleTimer = setInterval(() => {
@@ -12263,9 +12567,10 @@
       warmTimer = 0;
       warmTries = 0;
       pendingNoFetch = false;
-      // 只删自己加的徽标，游戏原有节点一个不动
+      // 只删自己加的徽标 / 总计行 / 提示，游戏原有节点一个不动
       document.querySelectorAll('[' + ATTR + ']').forEach((node) => node.remove());
       document.querySelectorAll('[' + TOTAL_ATTR + ']').forEach((node) => node.remove());
+      document.querySelectorAll('[' + HINT_ATTR + ']').forEach((node) => node.remove());
     }
 
     /**
@@ -12273,7 +12578,7 @@
      * 靠 `.storage-body` 是否在场决定画不画；观察器常驻期间只做本地扫描。
      */
     function sync() {
-      if (!marketBadge.enabled || !booted || destroyed) {
+      if (!convert.master || !booted || destroyed || (!convert.goods && !convert.assets)) {
         stop();
         return;
       }
@@ -12600,7 +12905,7 @@
       const now = Date.now();
       if (now < (rateKick.get(id) || 0)) return entry ? priceOf(entry) : undefined;
       rateKick.set(id, now + RATE_KICK_MS);
-      coinBook.ensureMany([id]).then(schedule, (err) => {
+      coinBook.ensureMany([id], 'BUY').then(schedule, (err) => {
         rateKick.set(id, Date.now() + RATE_RETRY_MS);
         log('银行折金：换汇买单补拉失败', (err && err.code) || (err && err.message) || err);
         schedule();
@@ -13006,7 +13311,7 @@
     }
 
     function start() {
-      if (running || !marketBadge.enabled || !booted || destroyed || !document.body) return;
+      if (running || !convert.master || !booted || destroyed || !document.body) return;
       running = true;
       if (!idleTimer) {
         idleTimer = setInterval(() => {
@@ -13092,7 +13397,7 @@
      * 靠 `.bank-modal-body` 是否在场决定画不画；观察器常驻期间只做本地扫描。
      */
     function sync() {
-      if (!marketBadge.enabled || !booted || destroyed) {
+      if (!convert.master || !booted || destroyed) {
         stop();
         return;
       }
@@ -13997,8 +14302,8 @@
    *  - 增值税 / 进口税 / 工作税 / 最低工资取自 /countries/summary 的 laws
    *    （个别环境 summary 不带 laws，这时才补一次 /countries，与「销售」共用同一份缓存）；
    *  - 「折金」用 fxFeed 的卖法币换黄金最优价，与「市场」的销售口径一致；
-   *  - 领土检查复用 regionFeed（与「工业」、商品比价的领土检查共用 10 分钟缓存），
-   *    已失去全部领土的流亡政府单独放到最底下。
+   *  - 领土检查走 territoryFeed（`/statistics/country?statistic=regions`，一次覆盖所有国家，
+   *    与「市场」共用 10 分钟缓存），已失去全部领土的流亡政府单独放到最底下。
    *
    * 只做展示与排序：不发交易请求、不写游戏数据。
    */
@@ -14479,7 +14784,8 @@
             statusEl.textContent = '正在拉取全球汇率（与「汇率」页共用）…';
             return;
           }
-          statusEl.textContent = '正在读取 ' + progress.done + '/' + progress.total + ' 个国家的领土…';
+          // 领土现在是一个批量接口，不再逐国请求，所以不报「X/Y 个国家」
+          statusEl.textContent = '正在读取各国领土…';
           return;
         }
 
@@ -14515,7 +14821,7 @@
         }
         const exiledCount = rows.filter((row) => row.exiled).length;
         const rateNote = fxFeed.updatedAt ? ' · 汇率 ' + formatClock(fxFeed.updatedAt) : ' · 汇率未加载';
-        let suffix = failures ? ' · ' + failures + ' 个国家领土读取失败' : '';
+        let suffix = failures ? ' · 领土读取失败（全部按有领土处理）' : '';
         // 个别国家被 429 拦下时整轮还是能出结果的，单独提醒一句额度
         if (limited) suffix += '（含 429，可到「设置」页生成专用密钥）';
         statusEl.textContent =
@@ -14572,57 +14878,40 @@
         applyPlayer(info);
       }
 
-      /** 命中缓存的一轮：regionFeed.ensure（10 分钟内不重复请求）。 */
-      const pullCached = (countryId) => regionFeed.ensure(countryId);
-      /** 绕过 TTL 的一轮：regionFeed.refresh，失败保留上一轮结果。 */
-      const pullFresh = (countryId) => regionFeed.refresh(countryId);
-
       /**
-       * 领土（流亡政府判断）：逐个国家查 regionFeed，pull 决定命中缓存还是绕过 TTL。
-       * 缓存里已有时直接跳过（不计等待），所以先打开「工业」再切过来几乎立刻出结果。
+       * 领土（流亡政府判断）：`/statistics/country?statistic=regions` 一次给出所有国家的地区数，
+       * value 为 0 即已失去全部领土。整轮只问这一个接口，不再逐国去打 /country/regions。
+       * 读不到就全部按「有领土」处理（与逐国接口失败时一致），只在状态栏报一次失败。
        */
-      async function loadLand(pull) {
-        let cursor = 0;
-        const worker = async () => {
-          while (cursor < rows.length) {
-            if (!alive) return;
-            const row = rows[cursor];
-            cursor += 1;
+      async function loadLand(fresh) {
+        progress = { done: 0, total: rows.length };
+        if (alive) paintStatus();
 
-            const cached = pull === pullCached ? regionFeed.get(row.id) : null;
-            if (cached) {
-              row.exiled = cached.length === 0;
-              progress = { done: progress.done + 1, total: progress.total };
-              if (alive) paintStatus();
-              continue;
-            }
+        let counts = null;
+        try {
+          counts = fresh ? await territoryFeed.refresh() : await territoryFeed.ensure();
+        } catch (err) {
+          if (err && err.code === 'UNAUTHORIZED') throw err;
+          if (err && err.code === 'HTTP' && String(err.message) === 'HTTP_429') limited = true;
+          failures += 1;
+          ctx.log('领土读取失败', (err && err.code) || 'ERROR');
+        }
+        if (!alive) return;
 
-            try {
-              const list = await pull(row.id);
-              row.exiled = list.length === 0;
-            } catch (err) {
-              if (err && err.code === 'UNAUTHORIZED') throw err;
-              if (err && err.code === 'HTTP' && String(err.message) === 'HTTP_429') limited = true;
-              failures += 1;
-              ctx.log('领土读取失败', row.name + ' · ' + ((err && err.code) || 'ERROR'));
-            }
-            progress = { done: progress.done + 1, total: progress.total };
-            if (alive) paintStatus();
-            await fxSleep(FX_GAP);
-          }
-        };
-        await Promise.all(
-          Array.from({ length: Math.min(FX_CONCURRENCY, rows.length) }, () => worker())
-        );
+        rows.forEach((row) => {
+          row.exiled = counts ? counts.get(String(row.id)) === 0 : false;
+        });
+        progress = { done: rows.length, total: rows.length };
+        if (alive) paintStatus();
       }
 
       /**
        * 拉一遍税费表。汇率与领土各自走共享缓存：
-       * 领土由 pull 决定命中 regionFeed 的 10 分钟缓存还是绕过 TTL，
+       * 领土由 fresh 决定命中 territoryFeed 的 10 分钟缓存还是绕过 TTL（一个接口就够），
        * 行情命中 fxFeed 的 10 分钟缓存，重新打开面板不会把上百个请求再打一遍。
        * countriesMode / taxes 的刷新口径同理：点「刷新数据」时连页面级条目一起绕过。
        */
-      function run(pull, countriesMode) {
+      function run(fresh, countriesMode) {
         if (!alive || loading) return;
         if (apiClient.state !== 'ok') {
           error = { code: apiClient.state === 'expired' ? 'UNAUTHORIZED' : 'NO_TOKEN' };
@@ -14653,11 +14942,12 @@
 
             rows = next;
             refreshRates();
+            // 先置 ratesLoading 再刷状态栏，否则这段会误报「正在读取各国领土」（此刻还在等汇率）
+            ratesLoading = true;
             progress = { done: 0, total: rows.length };
             paintStatus();
 
             // 汇率：共用行情缓存，过期才重拉（和「汇率」页共用同一轮）
-            ratesLoading = true;
             const rateJob = fxFeed
               .ensure()
               .catch((err) => {
@@ -14689,11 +14979,10 @@
             // 汇率与领土串着跑：两边都冷时各有一串请求，同时开会把并发推到 6，容易被 429
             await Promise.all([lawsJob, rateJob, playerJob]);
             if (!alive) return;
-            await loadLand(pull);
+            await loadLand(fresh);
             if (!alive) return;
-            // 「更新于」= 这屏里最旧的一份地区数据（命中缓存时不要谎报成「刚刚」）
-            const stamps = rows.map((row) => regionFeed.atOf(row.id)).filter(Boolean);
-            updatedAt = stamps.length ? Math.min.apply(null, stamps) : Date.now();
+            // 「更新于」= 这一份领土数据的缓存时间（命中缓存时不要谎报成「刚刚」）
+            updatedAt = territoryFeed.at() || Date.now();
           } catch (err) {
             if (err && err.name === 'AbortError') return;
             error = {
@@ -14717,9 +15006,9 @@
       }
 
       /** 打开面板 / 凭据晚到：领土走缓存，行情走各行自己的有效期。 */
-      const load = () => run(pullCached, 'ensure');
+      const load = () => run(false, 'ensure');
       /** 「刷新数据」：领土与国家清单绕过 TTL 重抓，行情仍按有效期（与「市场」「汇率」共用）。 */
-      const refresh = () => run(pullFresh, 'refresh');
+      const refresh = () => run(true, 'refresh');
 
       on(refreshBtn, 'click', () => refresh());
 
@@ -15396,6 +15685,8 @@
                 ctx.log('国家清单读取失败', (err && err.code) || (err && err.message) || err);
                 return [];
               }),
+              // 岗位折金是「卖币换金」优先、缺买单退回买币价（§2.3），两侧都要，
+              // 所以这里仍走完整一轮，不能只补 BUY
               fxFeed.ensure().catch((err) => {
                 ctx.log('汇率读取失败', (err && err.code) || (err && err.message) || err);
                 return null;
@@ -15811,22 +16102,25 @@
         <div class="eh-section">
           <div class="eh-h3">功能开关</div>
           <label class="eh-gd-switch">
-            <input type="checkbox" data-role="badge">
-            <span>显示金价换算</span>
+            <input type="checkbox" data-role="convert">
+            <span>使用金价换算</span>
           </label>
+          <label class="eh-gd-switch eh-gd-switch--sub">
+            <input type="checkbox" data-role="convert-goods">
+            <span>商品换算为金价</span>
+          </label>
+          <label class="eh-gd-switch eh-gd-switch--sub">
+            <input type="checkbox" data-role="convert-assets">
+            <span>仓库页计算资产</span>
+          </label>
+          <p class="eh-note">
+            主开关打开时，游戏启动会加载一次汇率；商品行情只在进入需要它的页面
+            （市场 / 公司管理 / 仓库）时按需加载。
+          </p>
           <label class="eh-gd-switch">
             <input type="checkbox" data-role="regions">
             <span>不在当地时展示目标地区列表</span>
           </label>
-          <label class="eh-gd-switch">
-            <input type="checkbox" data-role="auto-compare">
-            <span>商品市场自动加载比价数据</span>
-          </label>
-          <p class="eh-note is-warn" data-role="auto-note" hidden></p>
-          <div class="eh-row" data-role="auto-confirm" hidden>
-            <button class="eh-btn" type="button" data-role="auto-yes">仍然开启</button>
-            <button class="eh-btn eh-btn--ghost" type="button" data-role="auto-no">取消</button>
-          </div>
         </div>
         <div class="eh-section">
           <div class="eh-h3">操作</div>
@@ -15891,73 +16185,61 @@
       let usageReady = false;
       let usageError = '';
 
-      // 功能开关：原先在市场页，集中到这里管理；游戏页标注仍由 marketBadge / regionJump 自己维护
-      const badgeToggle = pane.querySelector('[data-role="badge"]');
+      // 功能开关：金价换算（主开关 + 两个分项）与地区入口
+      const convertToggle = pane.querySelector('[data-role="convert"]');
+      const goodsToggle = pane.querySelector('[data-role="convert-goods"]');
+      const assetsToggle = pane.querySelector('[data-role="convert-assets"]');
       const regionToggle = pane.querySelector('[data-role="regions"]');
-      const autoToggle = pane.querySelector('[data-role="auto-compare"]');
-      const autoNote = pane.querySelector('[data-role="auto-note"]');
-      const autoConfirm = pane.querySelector('[data-role="auto-confirm"]');
-      const autoYes = pane.querySelector('[data-role="auto-yes"]');
-      const autoNo = pane.querySelector('[data-role="auto-no"]');
-      const AUTO_WARN =
-        '开启后会在游戏启动时自动获取全球行情，数据请求量比较大，可能拖慢游戏启动速度。该选项关闭时，也可以在市场页获取完整数据后正常展示比价。';
 
+      /** 主开关关掉时两个分项变灰：它们的输出都挂在主开关下面，单独打开没有意义。 */
       const syncToggles = () => {
-        badgeToggle.checked = marketBadge.enabled;
+        convertToggle.checked = convert.master;
+        goodsToggle.checked = convert.goods;
+        assetsToggle.checked = convert.assets;
+        goodsToggle.disabled = !convert.master;
+        assetsToggle.disabled = !convert.master;
         regionToggle.checked = regionJump.enabled;
-        autoToggle.checked = goodsAuto.enabled;
-        autoConfirm.hidden = true;
-        autoNote.hidden = true;
-        autoNote.textContent = '';
       };
 
-      on(badgeToggle, 'change', () => {
-        marketBadge.setEnabled(badgeToggle.checked);
-        // 工作页 / 公司管理页 / 仓库 / 银行折金跟随同一个开关
+      /** 任一开关变化后统一重挂页面标注：跟不跟随、跟随哪一项由各模块自己判断。 */
+      const syncConvert = () => {
+        marketBadge.sync();
         workGold.sync();
         wageGold.sync();
         factoryValue.sync();
         storageValue.sync();
         bankValue.sync();
-        ctx.log('金价换算', badgeToggle.checked ? '开' : '关');
+      };
+
+      on(convertToggle, 'change', () => {
+        convert.setMaster(convertToggle.checked);
+        // 重新打开主开关：补一次汇率预抓，别让玩家为了看折金先去开面板
+        if (convert.master) fxAuto.kick();
+        syncToggles();
+        syncConvert();
+        ctx.log('金价换算', convert.master ? '开' : '关');
+        ctx.ui.reposition();
+      });
+
+      on(goodsToggle, 'change', () => {
+        convert.setGoods(goodsToggle.checked);
+        syncToggles();
+        syncConvert();
+        ctx.log('商品换算为金价', convert.goods ? '开' : '关');
+        ctx.ui.reposition();
+      });
+
+      on(assetsToggle, 'change', () => {
+        convert.setAssets(assetsToggle.checked);
+        syncToggles();
+        syncConvert();
+        ctx.log('仓库页计算资产', convert.assets ? '开' : '关');
+        ctx.ui.reposition();
       });
 
       on(regionToggle, 'change', () => {
         regionJump.setEnabled(regionToggle.checked);
         ctx.log('地区快捷跳转', regionToggle.checked ? '开' : '关');
-      });
-
-      // 自动比价默认关闭：勾选只展开提醒，点「仍然开启」才真正生效
-      on(autoToggle, 'change', () => {
-        if (!autoToggle.checked) {
-          goodsAuto.setEnabled(false);
-          syncToggles();
-          ctx.ui.reposition();
-          return;
-        }
-        autoToggle.checked = false;
-        autoConfirm.hidden = false;
-        autoNote.textContent = AUTO_WARN;
-        autoNote.hidden = false;
-        ctx.ui.reposition();
-      });
-
-      on(autoYes, 'click', () => {
-        goodsAuto.setEnabled(true);
-        syncToggles();
-        ctx.ui.reposition();
-      });
-
-      on(autoNo, 'click', () => {
-        syncToggles();
-        ctx.ui.reposition();
-      });
-
-      // 「清除本地设置」等其它入口也会关掉自动比价，勾选状态跟着同步
-      const offAuto = goodsAuto.subscribe(() => {
-        if (!alive) return;
-        syncToggles();
-        ctx.ui.reposition();
       });
 
       syncToggles();
@@ -16272,8 +16554,11 @@
 
       on(pane.querySelector('[data-role="reset-all"]'), 'click', () => {
         ctx.ui.resetAll();
-        // 自动比价也回到默认关闭，同时停掉后台的自动刷新（设置页的勾选状态由订阅同步）
-        goodsAuto.setEnabled(false);
+        // 存储被清空后三项开关回到默认（全开）：内存状态、勾选框与页面标注一起复位
+        convert.reset();
+        syncToggles();
+        syncConvert();
+        fxAuto.kick();
         say('已清除本地设置，界面恢复默认');
         ctx.ui.reposition();
       });
@@ -16295,7 +16580,6 @@
         clearTimeout(flashTimer);
         clearTimeout(apiFlashTimer);
         clearInterval(usageTimer);
-        offAuto();
       });
 
       syncApi();
@@ -16456,8 +16740,8 @@
       bankValue.sync();
       // 整页跳进来时（SPA 没接住的那一档）地址里还带着商品 / 品质意图，补一次消费
       marketJump.start();
-      // 「商品市场自动加载比价数据」开启时，启动就预抓一次行情（延迟几秒，先让游戏首屏跑完）
-      goodsAuto.start(false);
+      // 「使用金价换算」打开时，启动就预抓一次汇率（延迟几秒，先让游戏首屏跑完）
+      fxAuto.kick();
 
       window.EclesiarHelper = api;
       log('已启动 v' + VERSION);
@@ -16477,8 +16761,8 @@
     clearTimeout(resizeFollowUp);
     clearTimeout(suppressClickTimer);
     if (hostObserver) hostObserver.disconnect();
-    // 先停自动刷新与页面上的徽标，再断开路由与接口
-    goodsAuto.stop();
+    // 先停汇率预抓与页面上的徽标，再断开路由与接口
+    fxAuto.stop();
     goodsSnapshot.cancel();
     marketBadge.stop();
     regionJump.stop();

@@ -11,7 +11,8 @@
    │  读数据源 getter，订阅变化；不持有接口缓存，也不自己写接口缓存
    ▼
 数据层（只保存由载荷派生的结构）
-  coinBook | fxFeed(国家清单/税率/quotes) | regionFeed | goodsSnapshot | playerFeed | profileFeed
+  coinBook | fxFeed(国家清单/税率/quotes) | regionFeed | territoryFeed | goodsSnapshot |
+  playerFeed | profileFeed
    │  组合接口、排序、判断流亡、维护进度
    ▼
 请求层 apiCache（唯一缓存：key = path + 规范化参数）
@@ -118,7 +119,7 @@ profileFeed.reset();    // 清技能等级
 - 每个币种**买卖两侧各一个 key**：`/market/coin/get?currency_id=…&transaction=SELL|BUY`，10 分钟。
 - `quote(id)` → `{ asks, bids, at: min(两侧), empty, partial, stale }`；两侧都没加载过返回 `null`。
 - `ready(id)`：两侧都 `fresh`。用于「整批命中就别跑一轮」的快路径。
-- `ensureMany(ids)`：补齐缺失的一侧，命中不发请求，失败只收集 key。
+- `ensureMany(ids, sides)`：补齐缺失的方向，命中不发请求、也不占 60ms 的请求间隔，失败只收集 key。`sides` 传 `'SELL'` / `'BUY'` 时只拉那一侧（默认两侧）——只做「货币折算成黄金」的地方传 `'BUY'`，那一侧就够，别顺手把卖单也拉一遍。
 - `load(ids, { mode, onRow, onProgress })` → **批次句柄**（`progress` / `failedIds` / `failedKeys` / `limited` / `cancelled` / `done` / `promise`），批结束即丢，不常驻。
   - 3 并发 + 60ms 间隔；命中的币种跳过间隔。
   - 首次失败后**串行补跑一次**（`refresh`，绕过冷却），429 直接跳过；补跑最多 8 个，其余直接算失败（失败面很大时多半是整体故障，逐个补只会拖长等待），两侧 key 都会列进 `failedKeys`。
@@ -136,14 +137,22 @@ profileFeed.reset();    // 清技能等级
 - `run(mode)` 的两种路径：
   - **全部命中**（`mode === 'ensure'` 且每个币种 `ready`）：直接从挂单簿拼 `quotes`，不置 `loading`、不显示进度、不发请求。行集合没变时**逐行比对首档价 / 状态 / 数据时间**，只重绘真正变了的行（只比 id 会让别处补拉后的旧价、甚至上一轮的「拉取失败」一直挂着）。
   - 否则逐币种跑 `coinBook.load`，进度与失败计数交给批次句柄。
+- `ensureSides(sides)`：一边拉国家清单一边按方向补齐全币种挂单（`coinBook.ensureMany(ids, sides)`）。启动预抓（`fxAuto`）传 `'BUY'`，商品行情定价传 `'SELL'`，这样每次只有「币种数」个请求而不是两倍。
 - `updatedAt` = `coinBook.oldestAt(当前列表)`；没有「整批成功」记录时（例如缓存是被商品市场页标注单独补的）退回逐行取最旧。
 
-### 3.3 `regionFeed`：国家 → 地区
+### 3.3 `regionFeed`：国家 → 地区清单
 
 - key：`/country/regions?country_id=…`，10 分钟；`empty` 谓词为「非数组或空数组」（失土国家的载荷是「没有 data」，默认规则认不出来）。
+- 只在**需要地区本身**的地方用：市场页的地区快捷跳转、工商「工业」。只判断「有没有领土」的地方用下面的 `territoryFeed`。
 - 载荷归一：`null` 表示「缓存被清空」，抛 `DROPPED` 让调用方按失败处理，**不能当成没有领土**，否则会把国家误判成流亡政府。
-- `get(id)`：未过期才返回（同步读取）；`atOf(id)`：缓存时间，供「更新于」取最旧；`ensure` / `refresh` / `exiled` / `clear`。
+- `get(id)`：未过期才返回（同步读取）；`atOf(id)`：缓存时间，供「更新于」取最旧；`ensure` / `refresh` / `clear`。只判断「有没有领土」不要用它（见 §3.3b）。
 - `refresh(id)` 在已有在途请求时先等它结束，再补一次真正的刷新（不会因为 in-flight 把刷新吞掉）。
+
+### 3.3b `territoryFeed`：各国领土数量
+
+- key：`/statistics/country?statistic=regions`，10 分钟；一次返回所有国家的地区数（`data[].country.id` + `data[].value`）。
+- `value === 0` 即已失去全部领土（流亡政府）；响应里没有的国家按「有领土」处理（`counts()` 里查不到就当有领土，不要写成「没有领土」）。
+- 存在的唯一理由是省请求：逐国问 `/country/regions` 要几十次，这里只要一次。「市场」的流亡标记与工商「税费」都读它，同一份缓存；只读公开数据，不需要登录凭据也算不出玩家信息。
 
 ### 3.4 `goodsSnapshot` / `goodsFeed`：各国市场行情
 
@@ -153,6 +162,7 @@ profileFeed.reset();    // 清技能等级
   - `updatedAt`：这屏数据里**最旧**的市场 key 时间，用于展示；一条都没读到（整轮全失败）时退回本轮检查时刻，只为让状态栏有一句可读的「刚检查过」，不参与任何新鲜度判断。工业 / 税费 / 岗位页同口径；
   - `checkedAt`：本轮检查结束时刻，只用于「多久之后再自动拉一轮」的调度。
 - `ensure(maxAge)`：`checkedAt` 在有效期内且 `entries` 非空就直接返回；刚失败过 60 秒内不自动重试（手动刷新不受限）。
+- 谁去调 `ensure` 有两类：面板「市场」页挂载 / 切标签，以及需要商品价值的页面（`marketBadge`、`factoryValue`、`storageValue`）在出现时通过 `goodsFeed.ensure()` 按需触发。两类共用同一轮请求，没有常驻定时器；页面静止的 60 秒重扫只会发现「已过 TTL」再补。
 - `entries` 每轮整表重建，没有做 `structural sharing`。
 
 ### 3.5 `playerFeed` / `profileFeed`：账号与技能
@@ -199,7 +209,7 @@ profileFeed.reset();    // 清技能等级
 2. **面板上的刷新按钮**：一律 `refresh` 口径（§6）。
 3. **`marketBadge` 的 60 秒本地重扫**（仅游戏商品市场页、仅前台）：只重算本地 DOM，**不发请求**；是否补拉由 10 分钟 TTL 决定，补拉失败退避 5 分钟。
 
-另有一处不靠玩家动作、但也不是轮询的补读：`apiClient.onAuth`（首次捕获登录凭据时）会让还没数据的 `goodsSnapshot`、岗位、工业、税费与市场页标注各补读一次，每次凭据变化只触发一次，没有定时器。它的作用是「面板先打开、凭据后到」时不至于一直空着，命中 TTL 时同样不发请求。
+另有一处不靠玩家动作、但也不是轮询的补读：`apiClient.onAuth`（首次捕获登录凭据时）会让还没数据的 `goodsSnapshot`、岗位、工业、税费、市场页标注与启动时的汇率预抓（`fxAuto`）各补读一次，每次凭据变化只触发一次，没有定时器。它的作用是「面板先打开、凭据后到」时不至于一直空着，命中 TTL 时同样不发请求。
 
 除此之外没有定时器。面板静止时数据不会自己更新——这是刻意的（§3.6 不轮询接口）。
 
@@ -221,7 +231,7 @@ profileFeed.reset();    // 清技能等级
 - 回调里**只读数据、只重绘**，不要再发起请求（否则容易自己触发自己）。
 - 值没变就不要重绘：`applyHere` / `applyPlayer` / `applyFields` 都先比较再决定。
 - 必须成对退订：面板用 `ctx.onDestroy`，页面级注入用 `stop()`；`destroy()` 后 `cache.stats().watchers` 必须为 0（它只统计 `apiCache.watch`，`playerFeed.watch` 也走这里）。
-- `fxFeed` / `goodsFeed` / `goodsAuto` 的 `subscribe` 与 `apiClient.onAuth` 是模块级注册，随实例终态一起失效（`destroy()` 后只能刷页面），`stop()` 不逐个退订；它们的回调一律先看 `running` / `alive` / `enabled` 再动作。
+- `fxFeed` / `goodsFeed` / `convert` 的 `subscribe` 与 `apiClient.onAuth` 是模块级注册，随实例终态一起失效（`destroy()` 后只能刷页面），`stop()` 不逐个退订；它们的回调一律先看 `running` / `alive` / 开关状态再动作。
 
 ## 6. 刷新语义
 
@@ -236,9 +246,9 @@ profileFeed.reset();    // 清技能等级
 | 按钮 | 实际动作 | 请求量 |
 | --- | --- | --- |
 | 汇率「刷新行情」 | `loadCountries('refresh')` + `coinBook.load(全部币种, refresh)` | 币种数 × 2 + 1 |
-| 市场「刷新行情」 | `loadCountries('refresh')` + 逐国 `refresh('/market/get')` + 逐国领土检查（命中 10 分钟缓存则为 0） | 国家数 + 1 + 领土请求数 |
+| 市场「刷新行情」 | `loadCountries('refresh')` + 逐国 `refresh('/market/get')` + 一次领土统计 + `ensureSides('SELL')`（命中 10 分钟缓存则为 0） | 国家数 + 2（汇率冷时再加币种数） |
 | 工业「刷新数据」 | `loadCountries('refresh')` + 逐国 `regionFeed.refresh` | 国家数 + 1 |
-| 税费「刷新数据」 | 清单 / 税率 refresh + 行情按 TTL + 逐国 `regionFeed.refresh` | 国家数 + 2 |
+| 税费「刷新数据」 | 清单 / 税率 refresh + 行情按 TTL + 一次 `territoryFeed.refresh` | 3 |
 | 工作「刷新岗位」 | `loadCountries('refresh')` + 逐页 `refresh('/market/jobs/get')` + 行情（按 TTL） | 国家数 × 页数 + 1（整轮硬上限 300） |
 
 表里只算这条动作**必然**发出的请求：行情 / 账号 / 领土都吃共享缓存，缓存已经新鲜时为 0。所以市场 / 税费 / 工作的「刷新」在汇率缓存是冷的时候，还会顺带触发一整轮 `币种数 × 2` 的换汇请求，实际量会明显高于表内数字。
