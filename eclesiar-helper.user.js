@@ -2,7 +2,7 @@
 // @name         Eclesiar 助手
 // @name:en      Eclesiar Helper
 // @namespace    https://github.com/Billdex/eclesiar-helper
-// @version      0.2.12
+// @version      0.3.0
 // @description  Eclesiar 经济 / 政治计算辅助插件：悬浮球面板 + 全球汇率总览 + 各国市场商品金价比价与销售税后收益估算 + 各国地区工业数据与税负 / 最低工资总览 + 各国招工信息按税后薪资金价排序，商品市场列表与上架表单直接标注折算金价，并可一键跳转游戏对应页面。
 // @description:en Eclesiar helper: floating panel + exchange rates + cross-market goods pricing and after-tax sale revenue in gold + sortable overviews of every region's industry data and every country's taxes and minimum wage + job listings ranked by after-tax pay in gold, plus one-click jumps to the matching game pages.
 // @author       billdex
@@ -43,7 +43,7 @@
    * 1. 常量与工具
    * ========================================================================= */
 
-  const VERSION = '0.2.12';
+  const VERSION = '0.3.0';
   const REPO_URL = 'https://github.com/Billdex/eclesiar-helper';
   /** 主源：jsDelivr 官方。自动更新与「安装更新」都以它为准，不接受任何第三方密钥。 */
   const CDN_RAW = 'https://cdn.jsdelivr.net/gh/Billdex/eclesiar-helper@main/';
@@ -13446,6 +13446,611 @@
     };
   })();
 
+  /* -------- 9.4a5 时间本地化：聊天消息 + HUD 时钟 -------- */
+
+  /**
+   * 游戏的时间都按 **游戏墙钟（实测为 UTC）** 显示：
+   *  - 聊天消息：`span[title]`，`title` 写「2026年12月2日 01:07」，正文「01:07」；
+   *    同一条消息的 `timestamp` 是 1796173656 = 2026-12-02 01:07:36Z；
+   *  - HUD：`第793天 · 02/12 · 08:02:31`，与本机（16:02:31，UTC+8）差 8 小时。
+   *
+   * 偏移不写死「游戏 = UTC」，而是**先从 HUD 的游戏原文实测**：
+   * `HH:MM:SS` + `DD/MM` 与 `Date.now()` 比出「游戏 − 本地」的分钟数并记下来。
+   * 顺序不能反——HUD 一旦被改写就不再是游戏原文，之后的换算一律用记下的偏移：
+   * `paintAll()` 先 `paintHud()`（读原文 → 记偏移 → 写本地），再处理消息列表。
+   *
+   * 展示：
+   *  - 消息正文 = 本地 `HH:mm`；不在本地「今天」的消息补日期，写成 `MM-DD HH:mm`；
+   *    完整本地日期与游戏原始时间写进 `title`。正文不加「次日 / 前日」这类字眼。
+   *  - HUD = 本地 `HH:MM:SS`，日期也同步成本地 `DD/MM`（沿用游戏自己的格式）；
+   *    「第 N 天」是游戏内天数，不动。
+   *
+   * 约束（AGENTS.md §3 白名单里登记的例外）：
+   *  - 只改写消息时间 `span` 的文本与 `title`、HUD 的时钟与日期两个 `span` 的文本；
+   *    原文按元素记在 WeakMap 里，关掉开关 / destroy() 时立刻还原；
+   *  - 不碰其它节点、布局、事件；
+   *  - HUD 每秒由 React 重渲染，观察器立即补写（写前比对；React 刚写回的那一帧会先被读到，
+   *    正是依靠它拿游戏原文刷新偏移）；
+   *  - 聊天面板是浮层，不按路由挂载：`[data-onboarding-anchor="chat-panel"]` 里出现时间节点就处理；
+   *  - 只认中文界面的时间格式（与「税后工资」等其它模块只认中文文案的口径一致）。
+   */
+  const chatTime = (() => {
+    const KEY = 'chatLocalTime';
+    /** 日期格式开关：`YYYY-MM-DD`（展示只到 `MM-DD`）与游戏默认的 `DD/MM`。 */
+    const KEY_ISO = 'chatDateIso';
+    const PANEL = '[data-onboarding-anchor="chat-panel"]';
+    /** 游戏写的 title：「2026年12月2日 01:07」。 */
+    const TITLE_RE = /^(\d{4})年(\d{1,2})月(\d{1,2})日 (\d{1,2}):(\d{2})$/;
+    const CLOCK_RE = /^\d{1,2}:\d{2}$/;
+    /**
+     * HUD 时钟：移动版是「08:02:31」，桌面版只有「09:11」（没有秒），秒可省略。
+     * 输出也跟随原文精度——原文没有秒就不补 `:00`。
+     */
+    const HUD_CLOCK_RE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/;
+    /** HUD 的「第793天」：HUD 定位锚点。 */
+    const DAY_RE = /^第\s*\d+\s*天$/;
+    /** 游戏写的 HUD 日期「02/12」= 日 / 月。 */
+    const DATE_GAME_RE = /^(\d{1,2})\/(\d{1,2})$/;
+    /** HUD 上可能出现的日期：游戏原文 `DD/MM`，或我们按 ISO 格式写的 `MM-DD`。 */
+    const DATE_ANY_RE = /^\d{1,2}[\/-]\d{1,2}$/;
+    const ATTR = 'data-eh-chat-time';
+    const SCAN_DELAY = 150;
+    const WARM_GAP = 500;
+    const WARM_TRIES = 10;
+    /** HUD 晚于插件启动才渲染时，低频重试找它；找到即停。 */
+    const HUD_RETRY_MS = 10 * 1000;
+    const HUD_RETRY_MAX = 30;
+    const HALF_YEAR = 183 * 24 * 60 * 60 * 1000;
+
+    let enabled = storage.read(KEY, true) !== false;
+    /** 默认开：`YYYY-MM-DD` 的顺序比游戏默认的 `DD/MM` 更符合中文玩家的习惯。 */
+    let isoDate = storage.read(KEY_ISO, true) !== false;
+    let running = false;
+    let observer = null;
+    let timer = 0;
+    let warmTimer = 0;
+    let warmTries = 0;
+    /** 元素 → 游戏原本的文本与 title；关掉开关时按它还原。 */
+    const originals = new WeakMap();
+    /** 游戏墙钟 − 本地墙钟（分钟）；HUD 还没读到时按「游戏是 UTC」兜底。 */
+    let offsetMin = null;
+    /** 当前页面上的 HUD 组（桌面 / 移动两套布局可能同时在 DOM 里）：[{ box, clockEl, dateEl }]。 */
+    let huds = [];
+    /** HUD 时钟元素 → { originalClock, originalDate, clock, date }。 */
+    const hudState = new WeakMap();
+    let hudTimer = 0;
+    let hudTries = 0;
+
+    const pad = (n) => (n < 10 ? '0' + n : String(n));
+
+    /**
+     * HUD 原文 → 「游戏墙钟 − 本地墙钟」的分钟数。
+     * HUD 是「DD/MM + HH:MM(SS)」、没有年份：年份先取本机的 UTC 年，再按「相差半年以内」修正一次，
+     * 跨年那一刻也不会算错。桌面 HUD 不显示秒，用本机的秒补上（误差落在一分钟内）；
+     * 结果再按 15 分钟取整——时区偏移都是 15 分钟的倍数，这样也能吸收几十秒的读取误差
+     * 与系统时钟的分钟级偏差。
+     */
+    function offsetFromHud(rawClock, rawDate) {
+      const tm = HUD_CLOCK_RE.exec(rawClock);
+      const dm = DATE_GAME_RE.exec(rawDate);
+      if (!tm || !dm) return null;
+      const now = Date.now();
+      const year = new Date(now).getUTCFullYear();
+      const month = Number(dm[2]);
+      const day = Number(dm[1]);
+      const hour = Number(tm[1]);
+      const minute = Number(tm[2]);
+      // 原文没有秒：拿本机的秒兜上，避免整分钟偏到上一分钟
+      const second = tm[3] == null ? new Date(now).getSeconds() : Number(tm[3]);
+      let gameMs = Date.UTC(year, month - 1, day, hour, minute, second);
+      if (gameMs - now > HALF_YEAR) {
+        gameMs = Date.UTC(year - 1, month - 1, day, hour, minute, second);
+      } else if (now - gameMs > HALF_YEAR) {
+        gameMs = Date.UTC(year + 1, month - 1, day, hour, minute, second);
+      }
+      // 上面是「游戏墙钟按 UTC 解释」与真实时刻的差；再减掉本地时区才是两个墙钟之差
+      // （UTC+8 且游戏 = UTC 时：0 − 480 = −480，即游戏时间比本地慢 8 小时）。
+      const tzLocal = -new Date(now).getTimezoneOffset();
+      const diff = Math.round((gameMs - now) / 60000) - tzLocal;
+      return Math.round(diff / 15) * 15;
+    }
+
+    /**
+     * 偏移只认第一次读到的值，之后只做「纠偏」：HUD 每秒重渲染，
+     * 读取的那一刻与本地时间有 1~2 秒误差，落在同一分钟里就不该让显示跟着跳。
+     */
+    function rememberOffset(value) {
+      if (!Number.isFinite(value)) return;
+      if (offsetMin === null || Math.abs(value - offsetMin) > 2) offsetMin = value;
+    }
+
+    /** 当前偏移；HUD 还没读到就按「游戏是 UTC」兜底（与旧行为一致）。 */
+    function gameOffset() {
+      return offsetMin === null ? new Date().getTimezoneOffset() : offsetMin;
+    }
+
+    /** 游戏墙钟（用 UTC 字段表示）→ 本地墙钟（同样用 UTC 字段表示，读取一律用 getUTC*）。 */
+    function localOfGameWall(gameMs) {
+      return new Date(gameMs - gameOffset() * 60000);
+    }
+
+    /** 这个「本地墙钟」是不是本地日历日的今天。 */
+    function isLocalToday(wall) {
+      const now = new Date();
+      return (
+        wall.getUTCFullYear() === now.getFullYear() &&
+        wall.getUTCMonth() === now.getMonth() &&
+        wall.getUTCDate() === now.getDate()
+      );
+    }
+
+    /**
+     * 本地墙钟 → 日期文本。ISO 开关打开时是 `MM-DD`（`YYYY-MM-DD` 的顺序，
+     * 页面里只精确到月日、不带年）；关掉时沿用游戏的 `DD/MM`。
+     */
+    function formatDay(wall) {
+      const month = pad(wall.getUTCMonth() + 1);
+      const day = pad(wall.getUTCDate());
+      return isoDate ? month + '-' + day : day + '/' + month;
+    }
+
+    /** 游戏日期原文 `DD/MM` → 按当前日期格式重排（只换顺序，不改是哪一天）。 */
+    function formatGameDate(rawDate) {
+      const dm = DATE_GAME_RE.exec(rawDate);
+      if (!dm) return null;
+      const day = pad(Number(dm[1]));
+      const month = pad(Number(dm[2]));
+      return isoDate ? month + '-' + day : day + '/' + month;
+    }
+
+    /** 悬停说明里的完整日期：ISO 开关打开时带年 `YYYY-MM-DD`，否则用中文写法。 */
+    function formatFullDate(wall) {
+      const year = wall.getUTCFullYear();
+      const month = wall.getUTCMonth() + 1;
+      const day = wall.getUTCDate();
+      return isoDate ? year + '-' + pad(month) + '-' + pad(day) : year + '年' + month + '月' + day + '日';
+    }
+
+    /**
+     * 游戏墙钟（title 里的时间）→ 本地正文与悬浮说明。
+     * 不在本地今天的消息带 `MM-DD`，免得相隔一天的两条消息都只写时分、看不出差别。
+     */
+    function localize(title, text) {
+      const match = TITLE_RE.exec(String(title || '').trim());
+      if (!match) return null;
+      if (!CLOCK_RE.test(text)) return null;
+
+      const at = localOfGameWall(
+        Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]))
+      );
+      if (Number.isNaN(at.getTime())) return null;
+
+      const clock = pad(at.getUTCHours()) + ':' + pad(at.getUTCMinutes());
+      const sameDay = isLocalToday(at);
+      const label = sameDay ? clock : formatDay(at) + ' ' + clock;
+      const tip =
+        '本地时间 ' +
+        formatFullDate(at) +
+        ' ' +
+        clock +
+        '（游戏原始时间 ' +
+        String(title).trim() +
+        '）';
+      return { clock, label, tip };
+    }
+
+    function restore(el) {
+      const origin = originals.get(el);
+      if (!origin) return;
+      if ((el.textContent || '').trim() !== origin.text) el.textContent = origin.text;
+      if (el.getAttribute('title') !== origin.title) el.setAttribute('title', origin.title);
+      el.removeAttribute(ATTR);
+    }
+
+    /**
+     * 单条消息时间。`title` 是唯一可信的原文来源：
+     *  - 它还是游戏格式 → 说明这条节点刚被渲染 / 被 React 复用给了另一条消息，
+     *    以它为准重记原文（否则关开关时会还原成上一条消息的时间）；
+     *  - 它已经被我们改成「本地时间 …」→ 用 WeakMap 里记下的原文。
+     * 正文也与 title 里的时分一致（游戏两处都写 HH:mm），所以原文文本可以从 title 还原。
+     */
+    function paintOne(el) {
+      const title = (el.getAttribute('title') || '').trim();
+      const match = TITLE_RE.exec(title);
+      let origin = originals.get(el);
+
+      if (match) {
+        origin = { text: pad(Number(match[4])) + ':' + pad(Number(match[5])), title };
+        originals.set(el, origin);
+      } else if (!origin) {
+        return;
+      }
+
+      const hit = localize(origin.title, origin.text);
+      if (!hit) {
+        // 已经改过、但原文现在读不出来（例如游戏换了 title 格式）：还原，别留半截
+        if (el.hasAttribute(ATTR)) restore(el);
+        return;
+      }
+      // 玩家与游戏同一时区、且消息就在本地今天：正文与原文一样，不做无意义的改写
+      if (hit.label === origin.text) {
+        if (el.hasAttribute(ATTR)) restore(el);
+        return;
+      }
+
+      if ((el.textContent || '').trim() !== hit.label) el.textContent = hit.label;
+      if ((el.getAttribute('title') || '').trim() !== hit.tip) el.setAttribute('title', hit.tip);
+      if (!el.hasAttribute(ATTR)) el.setAttribute(ATTR, '');
+    }
+
+    /* ---------- HUD 时钟 ---------- */
+
+    /**
+     * 以「第 N 天」为锚点找**所有** HUD：桌面与移动两套布局各渲染一份，
+     * 隐藏的那份节点仍在 DOM 里，只改第一个的话玩家看到的那份不会变。
+     * 时钟 / 日期可能不在直接父级（不同断点结构有差异），所以向上最多试 3 层。
+     */
+    function findHuds() {
+      if (huds.length && huds.every((item) => item.clockEl.isConnected && item.dateEl.isConnected)) {
+        return huds;
+      }
+      huds = [];
+      if (!document.body) return huds;
+      const spans = document.body.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i += 1) {
+        const el = spans[i];
+        if (!DAY_RE.test((el.textContent || '').trim())) continue;
+        let box = el.parentElement;
+        for (let depth = 0; depth < 3 && box; depth += 1) {
+          let clockEl = null;
+          let dateEl = null;
+          // 不限定 tag：桌面版可能用 div / time 包裹，只要求是叶子节点
+          const kids = box.querySelectorAll('span, div, time, b, strong');
+          for (let j = 0; j < kids.length; j += 1) {
+            const kid = kids[j];
+            if (kid.children.length) continue;
+            const text = (kid.textContent || '').trim();
+            if (!clockEl && HUD_CLOCK_RE.test(text)) clockEl = kid;
+            else if (!dateEl && DATE_ANY_RE.test(text)) dateEl = kid;
+          }
+          if (clockEl && dateEl) {
+            if (!huds.some((item) => item.clockEl === clockEl)) huds.push({ box, clockEl, dateEl });
+            break;
+          }
+          box = box.parentElement;
+        }
+      }
+      return huds;
+    }
+
+    /** HUD 原文（游戏墙钟）→ 本地时钟（精度跟随原文，桌面版没有秒）与日期（跨日时进 / 退一天）。 */
+    function hudLocal(rawClock, rawDate) {
+      const tm = HUD_CLOCK_RE.exec(rawClock);
+      const dm = DATE_GAME_RE.exec(rawDate);
+      if (!tm || !dm) return null;
+
+      const hasSecond = tm[3] != null;
+      let sec =
+        Number(tm[1]) * 3600 + Number(tm[2]) * 60 + (hasSecond ? Number(tm[3]) : 0) - gameOffset() * 60;
+      let shift = 0;
+      while (sec < 0) {
+        sec += 86400;
+        shift -= 1;
+      }
+      while (sec >= 86400) {
+        sec -= 86400;
+        shift += 1;
+      }
+      const hour = pad(Math.floor(sec / 3600));
+      const minute = pad(Math.floor((sec % 3600) / 60));
+      const clock = hasSecond ? hour + ':' + minute + ':' + pad(sec % 60) : hour + ':' + minute;
+
+      const now = Date.now();
+      const year = new Date(now).getUTCFullYear();
+      const month = Number(dm[2]);
+      const day = Number(dm[1]);
+      let base = Date.UTC(year, month - 1, day);
+      if (base - now > HALF_YEAR) base = Date.UTC(year - 1, month - 1, day);
+      else if (now - base > HALF_YEAR) base = Date.UTC(year + 1, month - 1, day);
+      const localDate = new Date(base + shift * 86400000);
+      return { clock, date: formatDay(localDate) };
+    }
+
+    /**
+     * 先读原文、再改写。时钟可能每秒（移动版）或每分钟（桌面版）被 React 重写，
+     * 日期一天才变一次，所以两者分开判断：
+     *  - 读到的值等于上次写入的本地值 → 这一帧没被覆盖，沿用 hudState 里记下的游戏原文；
+     *  - 否则就是游戏原文（时钟必然是；日期只有仍是 `DD/MM` 时才算）。
+     * 偏移只用游戏原文算，绝不拿我们写进去的本地值反推。
+     */
+    function paintHudOne(target) {
+      const rawClock = (target.clockEl.textContent || '').trim();
+      const rawDate = (target.dateEl.textContent || '').trim();
+      const state = hudState.get(target.clockEl) || {};
+      const clockPainted = rawClock === state.clock;
+      const datePainted = rawDate === state.date;
+      if (clockPainted && datePainted) return;
+
+      const gameClock = clockPainted ? state.originalClock : rawClock;
+      if (!HUD_CLOCK_RE.test(gameClock)) return;
+
+      let gameDate = state.originalDate;
+      if (!datePainted && DATE_GAME_RE.test(rawDate)) gameDate = rawDate;
+      if (!gameDate) return;
+
+      // 顺序：先用游戏原文刷新偏移，再算本地值、写回
+      rememberOffset(offsetFromHud(gameClock, gameDate));
+      const local = hudLocal(gameClock, gameDate);
+      if (!local) return;
+
+      // 两个开关各管各的：时间本地化关掉时时钟保持游戏原文，日期仍按「日期格式」重排
+      const wantClock = enabled ? local.clock : gameClock;
+      const wantDate = enabled ? local.date : formatGameDate(gameDate);
+      if (!wantDate) return;
+
+      if (wantClock !== rawClock) target.clockEl.textContent = wantClock;
+      if (wantDate !== rawDate) target.dateEl.textContent = wantDate;
+      hudState.set(target.clockEl, {
+        originalClock: gameClock,
+        originalDate: gameDate,
+        clock: wantClock,
+        date: wantDate
+      });
+    }
+
+    function paintHud() {
+      const list = findHuds();
+      for (let i = 0; i < list.length; i += 1) paintHudOne(list[i]);
+    }
+
+    /** 关开关时把 HUD 的时钟与日期还原成游戏原文（桌面 / 移动两份都要还原）。 */
+    function restoreHud() {
+      for (let i = 0; i < huds.length; i += 1) {
+        const target = huds[i];
+        const state = hudState.get(target.clockEl);
+        if (!state) continue;
+        if ((target.clockEl.textContent || '').trim() !== state.originalClock) {
+          target.clockEl.textContent = state.originalClock;
+        }
+        if ((target.dateEl.textContent || '').trim() !== state.originalDate) {
+          target.dateEl.textContent = state.originalDate;
+        }
+      }
+    }
+
+    /** HUD 晚于插件启动才渲染时低频重试找它；找到即停，不做常驻轮询。 */
+    function ensureHud() {
+      if (findHuds().length) {
+        if (hudTimer) {
+          clearInterval(hudTimer);
+          hudTimer = 0;
+        }
+        return true;
+      }
+      if (!hudTimer && hudTries < HUD_RETRY_MAX) {
+        hudTimer = setInterval(() => {
+          if (!running || hudTries >= HUD_RETRY_MAX) {
+            clearInterval(hudTimer);
+            hudTimer = 0;
+            return;
+          }
+          hudTries += 1;
+          if (findHuds().length) {
+            clearInterval(hudTimer);
+            hudTimer = 0;
+            paintHud();
+          }
+        }, HUD_RETRY_MS);
+      }
+      return false;
+    }
+
+    function paintMessages() {
+      const panels = document.querySelectorAll(PANEL);
+      for (let i = 0; i < panels.length; i += 1) {
+        const nodes = panels[i].querySelectorAll('span[title]');
+        for (let j = 0; j < nodes.length; j += 1) paintOne(nodes[j]);
+      }
+    }
+
+    function paintAll() {
+      if (!running) return;
+      // 顺序不能反：HUD 一旦被改写成当地值就不再是游戏原文，偏移必须先读、先记
+      if (ensureHud()) paintHud();
+      // 时间本地化关掉时只可能还剩「日期格式」这一项，消息不处理
+      if (enabled) paintMessages();
+    }
+
+    function restoreAll() {
+      document.querySelectorAll('[' + ATTR + ']').forEach((el) => restore(el));
+    }
+
+    function schedule() {
+      if (!running || timer) return;
+      timer = setTimeout(() => {
+        timer = 0;
+        paintAll();
+      }, SCAN_DELAY);
+    }
+
+    /**
+     * 两类变化分开处理：
+     *  - HUD 每秒被 React 重写一次，必须**立即**补写（走 150ms 防抖会看到一闪而过的游戏时间）；
+     *  - 聊天面板里的变化走防抖重扫；页面别处的动画 / 时钟跳动一概不理。
+     */
+    function onMutations(records) {
+      if (!running) return;
+      let hudDirty = false;
+      let listDirty = false;
+
+      // HUD 被整块重建时旧引用失效：置空后由这一轮重新找
+      if (huds.some((item) => !item.clockEl.isConnected)) {
+        huds = [];
+        hudDirty = true;
+      }
+
+      for (let i = 0; i < records.length; i += 1) {
+        const record = records[i];
+        const target = record.target;
+        const el = target && target.nodeType === 1 ? target : target && target.parentElement;
+
+        const hitHud =
+          el &&
+          huds.some(
+            (item) => el === item.clockEl || el === item.dateEl || item.box.contains(el)
+          );
+        if (hitHud) {
+          hudDirty = true;
+          continue;
+        }
+        if (el && el.closest && el.closest(PANEL)) {
+          listDirty = true;
+          continue;
+        }
+        if (record.type === 'childList') {
+          const added = record.addedNodes;
+          for (let j = 0; j < added.length; j += 1) {
+            const node = added[j];
+            if (!node || node.nodeType !== 1) continue;
+            if (
+              (node.matches && node.matches(PANEL)) ||
+              (node.querySelector && node.querySelector(PANEL))
+            ) {
+              listDirty = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (hudDirty) paintHud();
+      if (listDirty) schedule();
+    }
+
+    function start() {
+      if (running || !document.body) return;
+      running = true;
+      warmTries = 0;
+      hudTries = 0;
+      paintAll();
+      // 面板可能刚开、消息还在渲染：先密扫一小会儿，只扫本地 DOM
+      clearInterval(warmTimer);
+      warmTimer = setInterval(() => {
+        if (!running || warmTries >= WARM_TRIES) {
+          clearInterval(warmTimer);
+          warmTimer = 0;
+          return;
+        }
+        warmTries += 1;
+        paintAll();
+        if (warmTries >= WARM_TRIES) {
+          clearInterval(warmTimer);
+          warmTimer = 0;
+        }
+      }, WARM_GAP);
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(onMutations);
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['title']
+        });
+      }
+    }
+
+    function stop() {
+      running = false;
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      clearTimeout(timer);
+      clearInterval(warmTimer);
+      clearInterval(hudTimer);
+      timer = 0;
+      warmTimer = 0;
+      hudTimer = 0;
+      warmTries = 0;
+      hudTries = 0;
+      // 先按记录还原，再丢掉引用；偏移下次开启时从 HUD 重新实测
+      restoreHud();
+      restoreAll();
+      huds = [];
+      offsetMin = null;
+    }
+
+    /**
+     * 两个开关任一打开都要运行：时间本地化管时钟与消息，日期格式只管日期重排，
+     * 两个都关掉才整块停掉（并把已经改过的节点还原）。
+     */
+    function sync() {
+      if (!booted || destroyed || (!enabled && !isoDate)) {
+        stop();
+        return;
+      }
+      start();
+      schedule();
+    }
+
+    /**
+     * 切换日期格式后 HUD 上还是旧格式：把「上次写入的日期」清掉，下一轮就会按新格式重画。
+     * 时钟的写入记录要留着——否则会把我们写的本地时钟当成游戏原文，再叠一次偏移。
+     */
+    function markHudStale() {
+      for (let i = 0; i < huds.length; i += 1) {
+        const state = hudState.get(huds[i].clockEl);
+        if (!state) continue;
+        hudState.set(huds[i].clockEl, {
+          originalClock: state.originalClock,
+          originalDate: state.originalDate,
+          clock: state.clock
+        });
+      }
+    }
+
+    return {
+      get enabled() {
+        return enabled;
+      },
+      get isoDate() {
+        return isoDate;
+      },
+      setEnabled(next) {
+        const value = next === true;
+        if (value === enabled) return value;
+        enabled = value;
+        storage.write(KEY, value);
+        // 关掉时间本地化：消息立即还原；HUD 的时钟由 paintHudOne 按日期格式开关决定还改不改
+        if (!value) restoreAll();
+        sync();
+        return value;
+      },
+      setIsoDate(next) {
+        const value = next === true;
+        if (value === isoDate) return value;
+        isoDate = value;
+        storage.write(KEY_ISO, value);
+        markHudStale();
+        sync();
+        return value;
+      },
+      /** 「清除本地设置」：回到默认（全开）。 */
+      reset() {
+        enabled = true;
+        isoDate = true;
+        storage.write(KEY, true);
+        storage.write(KEY_ISO, true);
+        markHudStale();
+        sync();
+      },
+      start,
+      stop,
+      sync
+    };
+  })();
+
   /* -------- 9.4b 市场跳转：把面板里点的那一行带到游戏市场页 -------- */
 
   /**
@@ -16126,6 +16731,14 @@
             <input type="checkbox" data-role="regions">
             <span>不在当地时展示目标地区列表</span>
           </label>
+          <label class="eh-gd-switch">
+            <input type="checkbox" data-role="chat-local">
+            <span>根据本地时区显示时间</span>
+          </label>
+          <label class="eh-gd-switch">
+            <input type="checkbox" data-role="chat-date-iso">
+            <span>日期格式 YYYY-MM-DD</span>
+          </label>
         </div>
         <div class="eh-section">
           <div class="eh-h3">操作</div>
@@ -16195,6 +16808,8 @@
       const goodsToggle = pane.querySelector('[data-role="convert-goods"]');
       const assetsToggle = pane.querySelector('[data-role="convert-assets"]');
       const regionToggle = pane.querySelector('[data-role="regions"]');
+      const chatToggle = pane.querySelector('[data-role="chat-local"]');
+      const chatDateToggle = pane.querySelector('[data-role="chat-date-iso"]');
 
       /** 主开关关掉时两个分项变灰：它们的输出都挂在主开关下面，单独打开没有意义。 */
       const syncToggles = () => {
@@ -16204,6 +16819,8 @@
         goodsToggle.disabled = !convert.master;
         assetsToggle.disabled = !convert.master;
         regionToggle.checked = regionJump.enabled;
+        chatToggle.checked = chatTime.enabled;
+        chatDateToggle.checked = chatTime.isoDate;
       };
 
       /** 任一开关变化后统一重挂页面标注：跟不跟随、跟随哪一项由各模块自己判断。 */
@@ -16245,6 +16862,19 @@
       on(regionToggle, 'change', () => {
         regionJump.setEnabled(regionToggle.checked);
         ctx.log('地区快捷跳转', regionToggle.checked ? '开' : '关');
+      });
+
+      on(chatToggle, 'change', () => {
+        chatTime.setEnabled(chatToggle.checked);
+        syncToggles();
+        ctx.log('时间本地化', chatToggle.checked ? '开' : '关');
+        ctx.ui.reposition();
+      });
+
+      on(chatDateToggle, 'change', () => {
+        chatTime.setIsoDate(chatDateToggle.checked);
+        ctx.log('日期格式', chatDateToggle.checked ? 'YYYY-MM-DD' : '游戏默认');
+        ctx.ui.reposition();
       });
 
       syncToggles();
@@ -16561,6 +17191,7 @@
         ctx.ui.resetAll();
         // 存储被清空后三项开关回到默认（全开）：内存状态、勾选框与页面标注一起复位
         convert.reset();
+        chatTime.reset();
         syncToggles();
         syncConvert();
         fxAuto.kick();
@@ -16743,6 +17374,7 @@
       factoryValue.sync();
       storageValue.sync();
       bankValue.sync();
+      chatTime.sync();
       // 整页跳进来时（SPA 没接住的那一档）地址里还带着商品 / 品质意图，补一次消费
       marketJump.start();
       // 「使用金价换算」打开时，启动就预抓一次汇率（延迟几秒，先让游戏首屏跑完）
@@ -16776,6 +17408,7 @@
     factoryValue.stop();
     storageValue.stop();
     bankValue.stop();
+    chatTime.stop();
     marketJump.destroy();
     route.destroy();
     fxFeed.cancel();
