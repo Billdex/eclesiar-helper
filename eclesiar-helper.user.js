@@ -6344,13 +6344,48 @@ const WEAPON_MULTIPLIERS = new Map([
   ['Aircraft', [3, 3.8, 4.7, 5.9, 7.3]]
 ]);
 
-/** 商品 + 品质 → 伤害倍率；食物 / 机票 / 原材料不是武器，返回 null。 */
-function weaponMultiplier(api, quality) {
+/** 食物的恢复体力（Q1–Q5），与武器倍率一样按品质取档。 */
+const FOOD_STAMINA = [10, 20, 30, 40, 50];
+
+/**
+ * 采购视图的「效益行」：武器 / 飞机看伤害倍率，食物看恢复体力。
+ * 两者都给一条「每单位效益折多少金」的横向比价口径（黄金单价 ÷ 效益 × 步长），
+ * 机票与原材料既不是武器也不恢复体力，返回 null。
+ */
+function goodsBenefitSub(api, quality, gold) {
+  const index = Number(quality) - 1;
+  if (!(index >= 0) || index >= 5) return null;
+  const unitGold = gold == null ? null : fxGold(gold);
+  const goldMark = (value) =>
+    (value == null ? '<b>—</b>' : '<b>' + fxGold(value) + '</b>') + goldIconHtml('eh-gold-ico--sm');
+
+  if (api === 'Food') {
+    const stamina = FOOD_STAMINA[index];
+    const perTen = gold == null ? null : (gold / stamina) * 10;
+    return {
+      html: '恢复体力 <b>' + stamina + '</b> · 每10点体力 ' + goldMark(perTen),
+      title:
+        'Q' + quality + ' 的食物恢复 ' + stamina + ' 点体力。每 10 点体力 = 1 件黄金单价 ' +
+        (unitGold == null ? '—' : unitGold + ' 金') + ' ÷ ' + stamina + ' 点 × 10 = ' +
+        (perTen == null ? '—' : fxGold(perTen) + ' 金') + '。'
+    };
+  }
+
   const list = WEAPON_MULTIPLIERS.get(api);
   if (!list) return null;
-  const index = Number(quality) - 1;
-  if (!(index >= 0) || index >= list.length) return null;
-  return list[index];
+  const multiplier = list[index];
+  const perMult = gold == null ? null : gold / multiplier;
+  return {
+    html: '伤害倍率 <b>' + multiplier + '</b> · 每倍率 ' + goldMark(perMult),
+    title:
+      'Q' + quality + ' 的伤害倍率 ' + multiplier + '×（' +
+      (api === 'Aircraft'
+        ? '飞机 = 空中武器，任何情况都能用'
+        : '武器 = 地面武器，只在本国有边境的地区作战时能用') +
+      '），伤害 = 基础伤害 × 倍率。每倍率 = 1 件黄金单价 ' +
+      (unitGold == null ? '—' : unitGold + ' 金') + ' ÷ ' + multiplier +
+      ' = ' + (perMult == null ? '—' : fxGold(perMult) + ' 金') + '。'
+  };
 }
 
   /** 按键索引：原材料 quality=0，成品 Q1–Q5。 */
@@ -7691,24 +7726,13 @@ function weaponMultiplier(api, quality) {
               ' 金';
         el.appendChild(meta);
 
-        // 武器 / 飞机：补一行「伤害倍率 + 每倍率折多少金」，方便同档位横向比各国性价比
-        const multiplier = weaponMultiplier(pickedApi, pickedQuality);
-        if (multiplier) {
-          const perMult = row.gold == null ? null : row.gold / multiplier;
+        // 武器 / 飞机看伤害倍率、食物看恢复体力：补一行「每单位效益折多少金」，方便同档位横向比各国性价比
+        const benefit = goodsBenefitSub(pickedApi, pickedQuality, row.gold);
+        if (benefit) {
           const sub = document.createElement('span');
           sub.className = 'eh-gd-meta eh-gd-meta--sub';
-          sub.innerHTML =
-            '伤害倍率 <b>' + multiplier + '</b>，每倍率 ' +
-            (perMult == null ? '<b>—</b>' : '<b>' + fxGold(perMult) + '</b> 金');
-          sub.title =
-            'Q' + pickedQuality + ' 的伤害倍率 ' + multiplier + '×（' +
-            (pickedApi === 'Aircraft'
-              ? '飞机 = 空中武器，任何情况都能用'
-              : '武器 = 地面武器，只在本国有边境的地区作战时能用') +
-            '），伤害 = 基础伤害 × 倍率。每倍率 = 1 件黄金单价 ' +
-            (row.gold == null ? '—' : fxGold(row.gold)) +
-            ' 金 ÷ ' + multiplier +
-            ' = ' + (perMult == null ? '—' : fxGold(perMult)) + ' 金。';
+          sub.innerHTML = benefit.html;
+          sub.title = benefit.title;
           el.appendChild(sub);
         }
 
