@@ -2,7 +2,7 @@
 // @name         Eclesiar 助手
 // @name:en      Eclesiar Helper
 // @namespace    https://github.com/Billdex/eclesiar-helper
-// @version      0.3.0
+// @version      0.3.1
 // @description  Eclesiar 经济 / 政治计算辅助插件：悬浮球面板 + 全球汇率总览 + 各国市场商品金价比价与销售税后收益估算 + 各国地区工业数据与税负 / 最低工资总览 + 各国招工信息按税后薪资金价排序，商品市场列表与上架表单直接标注折算金价，并可一键跳转游戏对应页面。
 // @description:en Eclesiar helper: floating panel + exchange rates + cross-market goods pricing and after-tax sale revenue in gold + sortable overviews of every region's industry data and every country's taxes and minimum wage + job listings ranked by after-tax pay in gold, plus one-click jumps to the matching game pages.
 // @author       billdex
@@ -43,7 +43,7 @@
    * 1. 常量与工具
    * ========================================================================= */
 
-  const VERSION = '0.3.0';
+  const VERSION = '0.3.1';
   const REPO_URL = 'https://github.com/Billdex/eclesiar-helper';
   /** 主源：jsDelivr 官方。自动更新与「安装更新」都以它为准，不接受任何第三方密钥。 */
   const CDN_RAW = 'https://cdn.jsdelivr.net/gh/Billdex/eclesiar-helper@main/';
@@ -6334,6 +6334,25 @@
 
   const GOODS_QUALITIES = [1, 2, 3, 4, 5];
 
+/**
+ * 武器的伤害倍率（取自 wiki「Weapons」页）：按品质档 Q1–Q5 对应 Tier 1–5。
+ * 游戏里的「武器」是地面武器（只在为有边境的地区作战时能用），「飞机」是空中武器（任何情况都能用）。
+ * 伤害 = 基础伤害 × 倍率；「每倍率折多少金」= 一件的黄金单价 ÷ 该档倍率。
+ */
+const WEAPON_MULTIPLIERS = new Map([
+  ['Weapon', [2.5, 3.1, 3.9, 4.9, 6.1]],
+  ['Aircraft', [3, 3.8, 4.7, 5.9, 7.3]]
+]);
+
+/** 商品 + 品质 → 伤害倍率；食物 / 机票 / 原材料不是武器，返回 null。 */
+function weaponMultiplier(api, quality) {
+  const list = WEAPON_MULTIPLIERS.get(api);
+  if (!list) return null;
+  const index = Number(quality) - 1;
+  if (!(index >= 0) || index >= list.length) return null;
+  return list[index];
+}
+
   /** 按键索引：原材料 quality=0，成品 Q1–Q5。 */
   const GOODS_ITEMS = (() => {
     const list = [];
@@ -7121,6 +7140,10 @@
       const SELL_TITLE = '各国市场 · 税后黄金收入';
       const BUY_LEGEND =
         '黄金单价 = 该国最低挂单价 × 用黄金换该国货币的最优价。';
+      const BUY_MULT_LEGEND =
+        BUY_LEGEND +
+        '每倍率 = 黄金单价 ÷ 该品质的伤害倍率（武器 Q1–Q5 = 2.5 / 3.1 / 3.9 / 4.9 / 6.1×，' +
+        '飞机 Q1–Q5 = 3 / 3.8 / 4.7 / 5.9 / 7.3×，取自 wiki），越小越划算。';
       const SELL_LEGEND =
         '收入 = 该国最低挂单价 ×（100% − 增值税 − 进口税）× 用该国货币换黄金的最优价。';
       const SELL_BEST_LEGEND =
@@ -7266,8 +7289,10 @@
       };
 
       const syncLegend = () => {
-        if (mode !== 'sell') legendEl.textContent = BUY_LEGEND;
-        else if (pricing === 'best' && isProductApi(pickedApi)) legendEl.textContent = SELL_BEST_LEGEND;
+        if (mode !== 'sell') {
+          // 武器 / 飞机在采购视图里多一列「每倍率」：图例跟着补上口径说明
+          legendEl.textContent = weaponMultiplier(pickedApi, pickedQuality) ? BUY_MULT_LEGEND : BUY_LEGEND;
+        } else if (pricing === 'best' && isProductApi(pickedApi)) legendEl.textContent = SELL_BEST_LEGEND;
         else legendEl.textContent = SELL_LEGEND;
       };
 
@@ -7671,6 +7696,29 @@
               fxGold(row.gold) +
               ' 金';
         el.appendChild(meta);
+
+        // 武器 / 飞机：补一行「伤害倍率 + 每倍率折多少金」，方便同档位横向比各国性价比
+        const multiplier = weaponMultiplier(pickedApi, pickedQuality);
+        if (multiplier) {
+          const perMult = row.gold == null ? null : row.gold / multiplier;
+          const sub = document.createElement('span');
+          sub.className = 'eh-gd-meta eh-gd-meta--sub';
+          sub.innerHTML =
+            '倍率 <b>' + multiplier + '×</b> · 每倍率 ' +
+            (perMult == null
+              ? '<b>—</b>'
+              : '<b>' + fxGold(perMult) + '</b>' + goldIconHtml('eh-gold-ico--sm'));
+          sub.title =
+            'Q' + pickedQuality + ' 的伤害倍率 ' + multiplier + '×（' +
+            (pickedApi === 'Aircraft'
+              ? '飞机 = 空中武器，任何情况都能用'
+              : '武器 = 地面武器，只在本国有边境的地区作战时能用') +
+            '），伤害 = 基础伤害 × 倍率。每倍率 = 1 件黄金单价 ' +
+            (row.gold == null ? '—' : fxGold(row.gold)) +
+            ' 金 ÷ ' + multiplier +
+            ' = ' + (perMult == null ? '—' : fxGold(perMult)) + ' 金。';
+          el.appendChild(sub);
+        }
 
         return el;
       };
