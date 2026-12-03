@@ -7140,10 +7140,6 @@ function weaponMultiplier(api, quality) {
       const SELL_TITLE = '各国市场 · 税后黄金收入';
       const BUY_LEGEND =
         '黄金单价 = 该国最低挂单价 × 用黄金换该国货币的最优价。';
-      const BUY_MULT_LEGEND =
-        BUY_LEGEND +
-        '每倍率 = 黄金单价 ÷ 该品质的伤害倍率（武器 Q1–Q5 = 2.5 / 3.1 / 3.9 / 4.9 / 6.1×，' +
-        '飞机 Q1–Q5 = 3 / 3.8 / 4.7 / 5.9 / 7.3×，取自 wiki），越小越划算。';
       const SELL_LEGEND =
         '收入 = 该国最低挂单价 ×（100% − 增值税 − 进口税）× 用该国货币换黄金的最优价。';
       const SELL_BEST_LEGEND =
@@ -7289,10 +7285,8 @@ function weaponMultiplier(api, quality) {
       };
 
       const syncLegend = () => {
-        if (mode !== 'sell') {
-          // 武器 / 飞机在采购视图里多一列「每倍率」：图例跟着补上口径说明
-          legendEl.textContent = weaponMultiplier(pickedApi, pickedQuality) ? BUY_MULT_LEGEND : BUY_LEGEND;
-        } else if (pricing === 'best' && isProductApi(pickedApi)) legendEl.textContent = SELL_BEST_LEGEND;
+        if (mode !== 'sell') legendEl.textContent = BUY_LEGEND;
+        else if (pricing === 'best' && isProductApi(pickedApi)) legendEl.textContent = SELL_BEST_LEGEND;
         else legendEl.textContent = SELL_LEGEND;
       };
 
@@ -7704,10 +7698,8 @@ function weaponMultiplier(api, quality) {
           const sub = document.createElement('span');
           sub.className = 'eh-gd-meta eh-gd-meta--sub';
           sub.innerHTML =
-            '倍率 <b>' + multiplier + '×</b> · 每倍率 ' +
-            (perMult == null
-              ? '<b>—</b>'
-              : '<b>' + fxGold(perMult) + '</b>' + goldIconHtml('eh-gold-ico--sm'));
+            '伤害倍率 <b>' + multiplier + '</b>，每倍率 ' +
+            (perMult == null ? '<b>—</b>' : '<b>' + fxGold(perMult) + '</b> 金');
           sub.title =
             'Q' + pickedQuality + ' 的伤害倍率 ' + multiplier + '×（' +
             (pickedApi === 'Aircraft'
