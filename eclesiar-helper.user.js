@@ -2,7 +2,7 @@
 // @name         Eclesiar 助手
 // @name:en      Eclesiar Helper
 // @namespace    https://github.com/Billdex/eclesiar-helper
-// @version      0.3.0
+// @version      0.3.1
 // @description  Eclesiar 经济 / 政治计算辅助插件：悬浮球面板 + 全球汇率总览 + 各国市场商品金价比价与销售税后收益估算 + 各国地区工业数据与税负 / 最低工资总览 + 各国招工信息按税后薪资金价排序，商品市场列表与上架表单直接标注折算金价，并可一键跳转游戏对应页面。
 // @description:en Eclesiar helper: floating panel + exchange rates + cross-market goods pricing and after-tax sale revenue in gold + sortable overviews of every region's industry data and every country's taxes and minimum wage + job listings ranked by after-tax pay in gold, plus one-click jumps to the matching game pages.
 // @author       billdex
@@ -43,7 +43,7 @@
    * 1. 常量与工具
    * ========================================================================= */
 
-  const VERSION = '0.3.0';
+  const VERSION = '0.3.1';
   const REPO_URL = 'https://github.com/Billdex/eclesiar-helper';
   /** 主源：jsDelivr 官方。自动更新与「安装更新」都以它为准，不接受任何第三方密钥。 */
   const CDN_RAW = 'https://cdn.jsdelivr.net/gh/Billdex/eclesiar-helper@main/';
@@ -5424,14 +5424,15 @@
   /* -------- 9.2b 玩家信息：账号 id / 国籍 / 所在国家，以及公开资料里的经济技能 -------- */
 
   /**
-   * playerFeed 只取四个字段，各模块共用同一份缓存：
+   * playerFeed 只取五个字段，各模块共用同一份缓存：
    *  - accountId：账号 id，只用来拼公开资料地址；
    *  - nationalityId：玩家国籍，「销售」时用来判断本国免进口税；
    *  - countryId：当前所在国家（region.country.id），
    *    商品市场里的价格按「所在国市场的本币」计价（上架表单的单价 / 实收金额就是这种），
    *    折算成黄金必须知道这一条；
    *  - wallet：钱包余额 `[{ id, amount }]`（只留大于 0 的项），银行页「货币清单」折金用；
-   *    金额是接口原值，不格式化、不展示币种名。
+   *    金额是接口原值，不格式化、不展示币种名；
+   *  - maxEnergy：最大体力（`energy_bars.max_energy`），面板「市场」算机票消耗体力与体力成本用。
    * 固定用 POST /account/getuser（只认游戏登录凭据，带专用密钥会 401），
    * 结果只存内存，不展示原字段、不打印、不上报、不落盘；响应里的 bearer 等字段一律忽略。
    */
@@ -5469,10 +5470,16 @@
           wallet.push({ id, amount });
         });
       }
+      // 最大体力：energy_bars.max_energy（机票的体力消耗按它的百分比算）
+      const rawEnergyBars =
+        (account && account.energy_bars && typeof account.energy_bars === 'object' ? account.energy_bars : null) ||
+        (data && data.energy_bars && typeof data.energy_bars === 'object' ? data.energy_bars : null);
+      const rawMaxEnergy = Number(rawEnergyBars && rawEnergyBars.max_energy);
       return {
         accountId: Number(rawId) || 0,
         nationalityId: Number(rawNationality) || 0,
         countryId: Number(rawCountry) || 0,
+        maxEnergy: Number.isFinite(rawMaxEnergy) && rawMaxEnergy > 0 ? rawMaxEnergy : 0,
         wallet
       };
     };
@@ -5502,6 +5509,10 @@
       },
       get countryId() {
         return info ? info.countryId : 0;
+      },
+      /** 最大体力（`energy_bars.max_energy`）；还没拉到 / 接口没给时是 0。 */
+      get maxEnergy() {
+        return info && info.maxEnergy ? info.maxEnergy : 0;
       },
       /** 钱包余额 `[{ id, amount }]`；还没拉到 / 没有余额时是空数组。 */
       get wallet() {
@@ -6334,6 +6345,131 @@
 
   const GOODS_QUALITIES = [1, 2, 3, 4, 5];
 
+/**
+ * 武器的伤害倍率（取自 wiki「Weapons」页）：按品质档 Q1–Q5 对应 Tier 1–5。
+ * 游戏里的「武器」是地面武器（只在为有边境的地区作战时能用），「飞机」是空中武器（任何情况都能用）。
+ * 伤害 = 基础伤害 × 倍率；「每倍率折多少金」= 一件的黄金单价 ÷ 该档倍率。
+ */
+const WEAPON_MULTIPLIERS = new Map([
+  ['Weapon', [2.5, 3.1, 3.9, 4.9, 6.1]],
+  ['Aircraft', [3, 3.8, 4.7, 5.9, 7.3]]
+]);
+
+/** 食物的恢复体力（Q1–Q5），与武器倍率一样按品质取档。 */
+const FOOD_STAMINA = [10, 20, 30, 40, 50];
+
+/** 机票扣除的最大体力百分比（Q1–Q5）：Q5 完全不消耗体力。 */
+const TICKET_STAMINA_PCT = [40, 30, 20, 10, 0];
+
+/**
+ * 全球最便宜的「每 10 点体力」食物成本：把所有国家的食物挂单放在一起比，
+ * 每档各自 黄金单价 ÷ 恢复体力 × 10，取最小（跳过流亡政府与缺汇率的国家，与「全球最低采购价」同口径）。
+ * 机票的体力成本用它——体力在哪个国家都能吃回来，不限于机票所在国的市场。
+ * 返回 { perTen, quality, country, code }（country 用于悬浮说明点名）；一份食物挂单都没有时返回 null。
+ */
+function goodsBestFoodPerTen(markets) {
+  let best = null;
+  (Array.isArray(markets) ? markets : []).forEach((entry) => {
+    if (!entry || entry.exiled || !entry.items) return;
+    const rate = fxFeed.rateFor(entry.currency.id);
+    if (!(rate > 0)) return;
+    GOODS_QUALITIES.forEach((q) => {
+      const offer = entry.items.get('Food#' + q);
+      const price = offer ? Number(offer.price) : 0;
+      if (!(price > 0)) return;
+      const perTen = ((price * rate) / FOOD_STAMINA[q - 1]) * 10;
+      if (!best || perTen < best.perTen) {
+        best = { perTen, quality: q, country: entry.name, code: entry.currency.code };
+      }
+    });
+  });
+  return best;
+}
+
+/** 体力点数：整数就直接写整数，带小数时留一位。 */
+function staminaText(value) {
+  if (!Number.isFinite(value)) return '—';
+  return String(Number(value.toFixed(1)));
+}
+
+/**
+ * 采购视图的「效益行」：
+ *  - 武器 / 飞机看伤害倍率，每倍率 = 黄金单价 ÷ 倍率；
+ *  - 食物看恢复体力，每 10 点体力 = 黄金单价 ÷ 体力 × 10；
+ *  - 机票看消耗体力（最大体力 × 该档百分比）与「体力成本」（消耗体力 ÷ 10 × 全球最便宜的每 10 点体力成本）。
+ * 原材料返回 null。`ctx` 提供 `gold`（一件的黄金单价）、`maxEnergy`（玩家最大体力）与 `foodPerTen`（全球食物最便宜档）。
+ */
+function goodsBenefitSub(api, quality, ctx) {
+  const index = Number(quality) - 1;
+  if (!(index >= 0) || index >= 5) return null;
+  const gold = ctx && ctx.gold != null ? ctx.gold : null;
+  const unitGold = gold == null ? null : fxGold(gold);
+  // fxGold 对 0 返回「—」（它给的是单价），但机票的体力成本 0 是真值，要照实写 0
+  const goldMark = (value) =>
+    (value == null ? '<b>—</b>' : '<b>' + (value === 0 ? '0' : fxGold(value)) + '</b>') +
+    goldIconHtml('eh-gold-ico--sm');
+
+  if (api === 'Food') {
+    const stamina = FOOD_STAMINA[index];
+    const perTen = gold == null ? null : (gold / stamina) * 10;
+    return {
+      html: '恢复体力 <b>' + stamina + '</b> · 每10点体力 ' + goldMark(perTen),
+      title:
+        'Q' + quality + ' 的食物恢复 ' + stamina + ' 点体力。每 10 点体力 = 1 件黄金单价 ' +
+        (unitGold == null ? '—' : unitGold + ' 金') + ' ÷ ' + stamina + ' 点 × 10 = ' +
+        (perTen == null ? '—' : fxGold(perTen) + ' 金') + '。'
+    };
+  }
+
+  if (api === 'Airplane ticket') {
+    const pct = TICKET_STAMINA_PCT[index];
+    const maxEnergy = ctx && ctx.maxEnergy > 0 ? ctx.maxEnergy : 0;
+    const food = ctx && ctx.foodPerTen ? ctx.foodPerTen : null;
+    const noCost = pct === 0;
+    const spent = noCost ? 0 : maxEnergy > 0 ? (maxEnergy * pct) / 100 : null;
+    // Q5 不消耗体力，成本必定是 0；其余档缺最大体力或食物行情时算不出来
+    const cost = noCost ? 0 : spent == null || !food ? null : (spent / 10) * food.perTen;
+    let title = 'Q' + quality + ' 的机票消耗最大体力的 ' + pct + '%。';
+    title += noCost
+      ? '这一档完全恢复，不消耗体力，体力成本 = 0。'
+      : maxEnergy > 0
+        ? '消耗体力 = 最大体力 ' + staminaText(maxEnergy) + ' × ' + pct + '% = ' + staminaText(spent) + ' 点。'
+        : '还没读到最大体力（账号信息的 energy_bars.max_energy），暂时无法换算消耗的体力点数。';
+    if (!noCost) {
+      title +=
+        cost == null
+          ? food
+            ? '缺少最大体力，无法估算体力成本。'
+            : '所有国家当前都没有食物挂单，无法估算体力成本。'
+          : '体力成本 = ' + staminaText(spent) + ' 点 ÷ 10 × 全球最便宜的「每10点体力」成本 ' +
+            fxGold(food.perTen) + ' 金（' + food.country + ' ' + food.code + ' · Q' + food.quality +
+            ' 食物）= ' + fxGold(cost) + ' 金。';
+    }
+    return {
+      html:
+        '消耗体力 <b>' + (spent == null ? '—' : staminaText(spent)) + '</b>（' + pct + '%） · 体力成本 ' +
+        goldMark(cost),
+      title
+    };
+  }
+
+  const list = WEAPON_MULTIPLIERS.get(api);
+  if (!list) return null;
+  const multiplier = list[index];
+  const perMult = gold == null ? null : gold / multiplier;
+  return {
+    html: '伤害倍率 <b>' + multiplier + '</b> · 每倍率 ' + goldMark(perMult),
+    title:
+      'Q' + quality + ' 的伤害倍率 ' + multiplier + '×（' +
+      (api === 'Aircraft'
+        ? '飞机 = 空中武器，任何情况都能用'
+        : '武器 = 地面武器，只在本国有边境的地区作战时能用') +
+      '），伤害 = 基础伤害 × 倍率。每倍率 = 1 件黄金单价 ' +
+      (unitGold == null ? '—' : unitGold + ' 金') + ' ÷ ' + multiplier +
+      ' = ' + (perMult == null ? '—' : fxGold(perMult) + ' 金') + '。'
+  };
+}
+
   /** 按键索引：原材料 quality=0，成品 Q1–Q5。 */
   const GOODS_ITEMS = (() => {
     const list = [];
@@ -7109,6 +7245,8 @@
       let myCountryId = 0;
       // 当前所在国家：只用来给列表里对应国家换一套配色，不置顶、不改排序、不参与计算
       let hereCountryId = 0;
+      // 玩家最大体力（energy_bars.max_energy）：机票的「消耗体力」按它的百分比算
+      let maxEnergy = 0;
       let hereLoading = false;
       let playerLoading = false;
       let playerFailed = false;
@@ -7232,8 +7370,10 @@
       const applyHere = (info) => {
         if (!alive) return;
         const next = (info && info.countryId) || 0;
-        if (next === hereCountryId) return;
+        const nextEnergy = (info && info.maxEnergy) || 0;
+        if (next === hereCountryId && nextEnergy === maxEnergy) return;
         hereCountryId = next;
+        maxEnergy = nextEnergy;
         render();
         ctx.ui.reposition();
       };
@@ -7672,6 +7812,21 @@
               ' 金';
         el.appendChild(meta);
 
+        // 武器 / 飞机看伤害倍率、食物看恢复体力、机票看消耗体力：补一行「每单位效益折多少金」，
+        // 方便同档位横向比各国性价比
+        const benefit = goodsBenefitSub(pickedApi, pickedQuality, {
+          gold: row.gold,
+          maxEnergy: row.maxEnergy,
+          foodPerTen: row.foodPerTen
+        });
+        if (benefit) {
+          const sub = document.createElement('span');
+          sub.className = 'eh-gd-meta eh-gd-meta--sub';
+          sub.innerHTML = benefit.html;
+          sub.title = benefit.title;
+          el.appendChild(sub);
+        }
+
         return el;
       };
 
@@ -7683,6 +7838,9 @@
         const selling = mode === 'sell';
         // 最优价只对四种成品有效：原材料没有品质档，一律按市场最低挂单价
         const bestPricing = selling && isProductApi(pickedApi) && pricing === 'best';
+        // 机票的体力成本统一取「全球」最便宜的食物恢复成本：跨国家、跨品质比一次，所有行共用
+        const foodPerTen =
+          !selling && pickedApi === 'Airplane ticket' ? goodsBestFoodPerTen(goodsSnapshot.entries) : null;
 
         goodsSnapshot.entries.forEach((entry) => {
           const listed = entry.items && entry.items.get(item.key);
@@ -7699,6 +7857,9 @@
               rate,
               gold,
               sortGold: gold,
+              // 机票行的「消耗体力 / 体力成本」：最大体力 + 全球食物里最便宜的每 10 点体力成本
+              maxEnergy,
+              foodPerTen,
               exiled: Boolean(entry.exiled)
             });
             return;
